@@ -103,7 +103,7 @@ ADVANCED_SPEC_BY_CLASS: dict[int, str] = {
 
 
 def valid_occupied_specialization(class_code: int, code: int) -> bool:
-    return code in (1, 2) or (code == 0 and class_code == 3)  # Wukong
+    return code in (1, 2) or (code == 0 and class_code in (3, 17))  # Wukong, Shai
 
 
 def class_name(code: int) -> Optional[str]:

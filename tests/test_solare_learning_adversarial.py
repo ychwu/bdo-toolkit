@@ -16,6 +16,8 @@ import pytest
 from typing import cast
 
 import bdo_toolkit.solare._detail_learning as learning
+from bdo_toolkit.solare._constants import CLASS_NAMES
+from bdo_toolkit.solare._details import _specialization
 from bdo_toolkit.solare._discovery import DiscoveredSolareFamily
 
 
@@ -649,12 +651,18 @@ def test_all_zero_draws_do_not_establish_a_unique_outcome_layout() -> None:
     assert learning._balanced_counter_solution(rows, performance.occupancies) is None
 
 
-@pytest.mark.parametrize("second_class, expected", [(3, 3), (6, None)])
-def test_zero_specialization_requires_wukong_in_the_same_slot(second_class, expected):
-    # Wukong and Scholar both display Ascension. Only Wukong has a proven zero.
+@pytest.mark.parametrize("second_class", sorted(CLASS_NAMES))
+def test_occupied_zero_specialization_is_class_specific(second_class):
+    expected = 3 if second_class in (3, 17) else None
     row = bytes((12, second_class, 101, 2, 0, 3))
     assert learning._learn_spec_offset((row,), 0, (2,)) == expected
     assert learning._learn_spec_offset((row + row[3:],), 0, (2,)) is None
+
+
+@pytest.mark.parametrize("class_code, name", [(3, "Ascension"), (17, "Talent")])
+def test_occupied_zero_preserves_wire_code_and_display_name(class_code, name):
+    specialization = _specialization(class_code, 0)
+    assert specialization.to_dict() == {"code": 0, "branch": "advanced", "name": name}
 
 
 def _zero_draw_tail() -> tuple[learning._RecordTable, tuple[int, ...]]:
