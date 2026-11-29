@@ -6,6 +6,28 @@ All notable released changes to `bdo-toolkit` are documented here.
 
 No unreleased changes yet.
 
+## 1.1.7 - 2026-11-29
+
+This release improves storage-transfer calibration and Shai Solare details.
+
+### Added
+
+- Calibrate storage transfers using a known destination town. Live and offline
+  item calibration accept an optional town through the API or CLI `--town`
+  option, helping identify one matching destination field across deposits.
+  Conflicting or ambiguous evidence still prevents a profile update.
+
+### Fixed
+
+- Prevent embedded timestamps from being learned as storage destinations.
+  Transfer calibration and live progress can distinguish a registered town
+  from a timestamp fragment when independent deposits show the clock advancing
+  with packet time. Competing town columns or insufficient clock evidence
+  continue to withhold ambiguous results.
+- Recognize Shai Talent with specialization code zero in Solare. Preserve raw
+  code 0 for occupied Shai slots and display Talent, retaining verified
+  performance details for those rows.
+
 ## 1.1.6 - 2026-11-25
 
 This patch improves Solare detail recovery around competing draw and addon positions.
