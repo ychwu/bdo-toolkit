@@ -6,6 +6,20 @@ All notable released changes to `bdo-toolkit` are documented here.
 
 No unreleased changes yet.
 
+## 1.1.8 - 2026-12-01
+
+This release preserves verified Solare details when specialization is unavailable.
+
+### Changed
+
+- Preserve Solare performance when specialization is unknown. Verified class
+  records and equipment remain available even when specialization cannot be
+  decoded. An unrecognized byte at a verified position is exposed as
+  `specialization_raw`; an ambiguous position leaves both the raw byte and
+  decoded specialization absent. Recognized specializations retain their
+  serialized form. Consumers must handle unavailable specialization values
+  on otherwise verified class records.
+
 ## 1.1.7 - 2026-11-29
 
 This release improves storage-transfer calibration and Shai Solare details.
