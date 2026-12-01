@@ -442,6 +442,22 @@ def build_solare_result(
             class_table_capabilities.update(rich_caps)
             overall_capabilities.update(overall_caps)
 
+    spec_warnings = []
+    for role, entries in (("rich", players), ("overall", overall_entries)):
+        if any(
+            slot.matches is not None and slot.specialization_code is None
+            for entry in entries for slot in entry.classes_played
+        ):
+            spec_warnings.append(f"{role}: specialization position unavailable")
+        for entry in entries:
+            for slot in entry.classes_played:
+                if slot.specialization_raw is not None:
+                    spec_warnings.append(
+                        f"{role} rank {entry.global_rank} {entry.name} slot {slot.slot}: "
+                        f"unknown specialization byte {slot.specialization_raw}"
+                    )
+    warnings += tuple(spec_warnings)
+
     evidence = _evidence(
         discovery,
         health,

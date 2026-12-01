@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
 from bdo_toolkit._protocol import BDOFrame
@@ -69,7 +69,7 @@ class _RichDetailLayout:
     class_offset: int
     matches_offset: int
     elo_offset: int
-    spec_offset: int
+    spec_offset: Optional[int]
     history_offset: int
     gear_offset: int
     draws_offset: int
@@ -92,7 +92,7 @@ class _RichDetailLayout:
         return max(
             self.matches_offset + 12,
             self.elo_offset + 4,
-            self.spec_offset + _CLASS_SLOT_COUNT,
+            self.spec_offset + _CLASS_SLOT_COUNT if self.spec_offset is not None else 0,
             self.history_offset + _CLASS_SLOT_COUNT * _HISTORY_SLOT_SIZE,
             self.gear_offset + _CLASS_SLOT_COUNT * _GEAR_SLOT_SIZE,
             self.draws_offset + 12,
@@ -114,7 +114,7 @@ class _OverallDetailLayout:
     aggregate_draws_offset: int
     aggregate_losses_offset: int
     class_offset: int
-    spec_offset: int
+    spec_offset: Optional[int]
     matches_offset: int
     wins_offset: int
     draws_offset: int
@@ -140,7 +140,7 @@ class _OverallDetailLayout:
             self.aggregate_draws_offset + 4,
             self.aggregate_losses_offset + 4,
             self.class_offset + _CLASS_SLOT_COUNT,
-            self.spec_offset + _CLASS_SLOT_COUNT,
+            self.spec_offset + _CLASS_SLOT_COUNT if self.spec_offset is not None else 0,
             self.matches_offset + 12,
             self.wins_offset + 12,
             self.draws_offset + 12,
@@ -488,6 +488,17 @@ def _decode_overall_aggregate_performance(
     return components
 
 
+def _registered_spec_sentinels_agree(
+    locations: Sequence[tuple[bytes, int]], class_offset: int, spec_offset: int,
+) -> bool:
+    """A changed empty-slot sentinel invalidates the registered spec placement."""
+    return all(
+        data[base + class_offset + slot] != EMPTY_CLASS_CODE
+        or data[base + spec_offset + slot] == EMPTY_SPEC_CODE
+        for data, base in locations for slot in range(_CLASS_SLOT_COUNT)
+    )
+
+
 def _decode_performance_slots(
     data: bytes,
     base: int,
@@ -499,9 +510,6 @@ def _decode_performance_slots(
     class_codes = tuple(
         data[base + layout.class_offset + index] for index in range(_CLASS_SLOT_COUNT)
     )
-    spec_codes = tuple(
-        data[base + layout.spec_offset + index] for index in range(_CLASS_SLOT_COUNT)
-    )
     matches = _read_u32_slots(data, base, layout.matches_offset)
     wins = _read_u32_slots(data, base, layout.wins_offset)
     draws = _read_u32_slots(data, base, layout.draws_offset)
@@ -512,7 +520,7 @@ def _decode_performance_slots(
     occupied_codes: set[int] = set()
     for slot in range(_CLASS_SLOT_COUNT):
         class_code = class_codes[slot]
-        spec_code = spec_codes[slot]
+        spec_code = data[base + layout.spec_offset + slot] if layout.spec_offset is not None else None
         slot_matches = matches[slot]
         slot_wins = wins[slot]
         slot_draws = draws[slot]
@@ -529,7 +537,7 @@ def _decode_performance_slots(
         if is_empty:
             seen_empty = True
             if (
-                spec_code != EMPTY_SPEC_CODE
+                (spec_code is not None and spec_code != EMPTY_SPEC_CODE)
                 or any((slot_matches, slot_wins, slot_draws, slot_losses))
                 or history_raw
             ):
@@ -543,12 +551,16 @@ def _decode_performance_slots(
             or class_code in occupied_codes
         ):
             return None
-        spec_valid = valid_occupied_specialization(class_code, spec_code)
+        specialization = (
+            _specialization(class_code, spec_code)
+            if spec_code is not None and valid_occupied_specialization(class_code, spec_code)
+            else None
+        )
         counters_valid = (
             0 < slot_matches <= _MAX_PLAUSIBLE_MATCHES
             and slot_wins + slot_draws + slot_losses == slot_matches
         )
-        if not isolate_fields and not (spec_valid and counters_valid):
+        if not isolate_fields and not counters_valid:
             return None
         occupied_codes.add(class_code)
 
@@ -577,7 +589,8 @@ def _decode_performance_slots(
                 slot=slot,
                 primary=slot == 0,
                 player_class=player_class,
-                specialization=_specialization(class_code, spec_code) if spec_valid else None,
+                specialization=specialization,
+                specialization_raw=spec_code if specialization is None else None,
                 matches=slot_matches if counters_valid else None,
                 wins=slot_wins if counters_valid else None,
                 draws=slot_draws if counters_valid else None,
@@ -628,6 +641,11 @@ def decode_solare_details(
         == rich.record_count
     ):
         return None
+
+    if layout.spec_offset is not None and not _registered_spec_sentinels_agree(
+        locations, layout.class_offset, layout.spec_offset
+    ):
+        layout = replace(layout, spec_offset=None)
 
     players: list[SolarePlayer] = []
     primary_codes: list[int] = []
@@ -729,6 +747,11 @@ def decode_solare_overall_details(
         and len(set(overall.names)) == _EXPECTED_OVERALL_RECORDS
     ):
         return None
+
+    if layout.spec_offset is not None and not _registered_spec_sentinels_agree(
+        locations, layout.class_offset, layout.spec_offset
+    ):
+        layout = replace(layout, spec_offset=None)
 
     elos: list[int] = []
     aggregates: list[Optional[tuple[int, int, int]]] = []

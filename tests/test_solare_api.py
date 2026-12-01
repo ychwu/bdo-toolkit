@@ -369,6 +369,20 @@ def test_snapshot_id_preserves_exact_overlap_and_identifies_divergence() -> None
     )
 
 
+def test_verified_unknown_specialization_participates_in_snapshot_identity() -> None:
+    player_class = SolareClass(21, "Maehwa")
+    unknown = SolareClassPerformance(0, True, player_class, specialization_raw=0)
+    player = SolarePlayer("RankOne", 1, player_class, classes_played=(unknown,))
+    overall = SolareOverallEntry("RankOne", 1, classes_played=(unknown,))
+    original = solare_snapshot_id((player,))
+    assert solare_snapshot_id((player,), overall_top_100=(overall,)) == original
+    for code in (None, 255):
+        other = replace(unknown, specialization_raw=code)
+        assert solare_snapshot_id((replace(player, classes_played=(other,)),)) != original
+    different = replace(overall, classes_played=(replace(unknown, specialization_raw=255),))
+    assert solare_snapshot_id((player,), overall_top_100=(different,)) != original
+
+
 def test_snapshot_id_preserves_only_semantically_equal_overall_details() -> None:
     player_class = SolareClass(11, "Lahn")
     class_performance = SolareClassPerformance(

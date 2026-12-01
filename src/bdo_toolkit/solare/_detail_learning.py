@@ -90,7 +90,7 @@ class _RecordTable:
 @dataclass(frozen=True)
 class _PerformanceOffsets:
     class_offset: int
-    spec_offset: int
+    spec_offset: Optional[int]
     matches_offset: int
     wins_offset: int
     draws_offset: int
@@ -234,29 +234,35 @@ def _learn_spec_offset(
     class_offset: int,
     occupancies: Sequence[int],
 ) -> Optional[int]:
-    candidates: list[int] = []
-    record_end = len(rows[0])
-    for offset in range(record_end - _CLASS_SLOT_COUNT + 1):
-        valid = True
-        observed_occupied: set[int] = set()
-        for row, occupied in zip(rows, occupancies):
-            for slot in range(_CLASS_SLOT_COUNT):
-                code = row[offset + slot]
-                if slot < occupied:
-                    if not valid_occupied_specialization(row[class_offset + slot], code):
-                        valid = False
-                        break
-                    observed_occupied.add(code)
-                elif code != EMPTY_SPEC_CODE:
-                    valid = False
-                    break
-            if not valid:
+    candidate = None
+    # Check a row with the most empty slots first to reject unrelated offsets
+    # cheaply. Occupied unknown bytes never contribute evidence for placement.
+    ordered = sorted(zip(rows, occupancies), key=lambda pair: pair[1])
+    for offset in range(len(rows[0]) - _CLASS_SLOT_COUNT + 1):
+        all_known = True
+        witnessed_occupancies: set[int] = set()
+        for row, occupied in ordered:
+            if any(
+                row[offset + slot] != EMPTY_SPEC_CODE
+                for slot in range(occupied, _CLASS_SLOT_COUNT)
+            ):
                 break
-        if valid and observed_occupied:
-            candidates.append(offset)
-            if len(candidates) > 1:
-                return None
-    return candidates[0] if len(candidates) == 1 else None
+            if all(
+                valid_occupied_specialization(row[class_offset + slot], row[offset + slot])
+                for slot in range(occupied)
+            ):
+                witnessed_occupancies.add(occupied)
+            else:
+                all_known = False
+                if not witnessed_occupancies and occupied == _CLASS_SLOT_COUNT:
+                    # Only full rows remain, so mixed occupancy cannot be witnessed.
+                    break
+        else:
+            if all_known or len(witnessed_occupancies) >= 2:
+                if candidate is not None:
+                    return None
+                candidate = offset
+    return candidate
 
 
 def _elo_candidates(records: _RecordTable) -> tuple[int, ...]:
@@ -546,17 +552,19 @@ def _anchored_zero_outcome_offsets(
     spec = _learn_spec_offset(rows, class_field, occupancies)
     history = _history_candidates(rows, occupancies, matches_offset, independent_counters=True)
     elos = _elo_candidates(records)
-    if spec is None or len(history) != 1 or len(elos) != 1:
+    if len(history) != 1 or len(elos) != 1:
         return ()
     raw, _ = _anchored_loadout_offsets(rows, occupancies)
     if raw is None:
         return ()
     fixed = [
-        (class_field, 3), (spec, 3), (matches_offset, 12),
+        (class_field, 3), (matches_offset, 12),
         (history[0], 3 * _HISTORY_SLOT_SIZE),
         (raw.gear_offset, 3 * _GEAR_SLOT_SIZE),
         (raw.addons_offset, 3 * _ADDON_SLOT_SIZE),
     ]
+    if spec is not None:
+        fixed.append((spec, 3))
     if elos[0] >= class_field:
         fixed.append((elos[0], 4))
     proofs: set[tuple[int, ...]] = set()
@@ -904,8 +912,6 @@ def _learn_performance_offsets(
     counter_check: Optional[Callable[[int, tuple[int, int, int]], bool]] = None,
 ) -> Optional[_PerformanceOffsets]:
     spec_offset = _learn_spec_offset(records.rows, class_offset, occupancies)
-    if spec_offset is None:
-        return None
 
     def validate(matches: int, outcomes: tuple[int, int, int]) -> bool:
         if counter_check is not None and not counter_check(matches, outcomes):
@@ -929,7 +935,7 @@ def _validate_performance_candidate(
     records: _RecordTable,
     class_offset: int,
     occupancies: tuple[int, ...],
-    spec_offset: int,
+    spec_offset: Optional[int],
     matches_offset: int,
     outcome_offsets: tuple[int, int, int],
     *,

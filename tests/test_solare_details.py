@@ -892,20 +892,31 @@ def test_overall_aggregate_requires_its_lightweight_slot_match_summary() -> None
     assert all(entry.total_matches is None for entry in result.entries)
 
 
+def test_registered_spec_sentinel_conflict_only_withholds_specialization():
+    layout = _REPRESENTATIVE_LAYOUT
+    synthetic = _synthetic_snapshot(layout)
+    damaged = _replace_overall_bytes(
+        synthetic, layout, ordinal=1, offset=layout.overall_specialization + 1, value=b"\xff"
+    )
+    result = decode_solare_overall_details(damaged, synthetic.overall)
+    assert result and {"performance", "aggregate_performance"} <= result.capabilities
+    slots = [slot for entry in result.entries for slot in entry.classes_played]
+    assert slots and all(slot.record_is_balanced and slot.specialization_code is None for slot in slots)
+
+
 @pytest.mark.parametrize(
-    ("offset_name", "value", "performance_survives"),
+    ("offset_name", "value"),
     (
-        ("overall_specialization", b"\xff", False),
-        ("overall_specialization", b"\x00", False),
-        ("overall_history", b"!", True),
-        ("overall_gear", b"\xff", True),
-        ("overall_addons", b"\xff", True),
+        ("overall_specialization", b"\xff"),
+        ("overall_specialization", b"\x00"),
+        ("overall_history", b"!"),
+        ("overall_gear", b"\xff"),
+        ("overall_addons", b"\xff"),
     ),
 )
 def test_overall_aggregate_is_independent_of_deeper_and_opaque_fields(
     offset_name: str,
     value: bytes,
-    performance_survives: bool,
 ) -> None:
     layout = _REPRESENTATIVE_LAYOUT
     synthetic = _synthetic_snapshot(layout)
@@ -926,13 +937,13 @@ def test_overall_aggregate_is_independent_of_deeper_and_opaque_fields(
     assert result is not None
     assert "aggregate_performance" in result.capabilities
     assert all(entry.total_matches is not None for entry in result.entries)
-    assert ("performance" in result.capabilities) is performance_survives
+    assert {"performance", "raw_extensions"} <= result.capabilities
+    if offset_name == "overall_specialization":
+        slot = result.entries[0].classes_played[0]
+        assert slot.specialization is None and slot.specialization_raw == value[0]
+        assert slot.record_is_balanced
     if offset_name == "overall_history":
         assert result.entries[0].classes_played[0].recent_results_raw == ()
-    if performance_survives:
-        assert "raw_extensions" in result.capabilities
-    else:
-        assert "raw_extensions" not in result.capabilities
 
 
 @pytest.mark.parametrize(

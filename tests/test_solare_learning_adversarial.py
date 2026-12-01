@@ -665,6 +665,34 @@ def test_occupied_zero_preserves_wire_code_and_display_name(class_code, name):
     assert specialization.to_dict() == {"code": 0, "branch": "advanced", "name": name}
 
 
+@pytest.mark.parametrize("rival", [None, "partial", "fully_recognized"])
+def test_multiple_unknown_specs_preserve_verified_performance(rival):
+    table, original = _performance_rows()
+    rows = []
+    for i, source in enumerate(table.rows):
+        row = bytearray(source)
+        if i in (0, 7):
+            row[_SPEC_OFFSET] = 0 if i == 0 else 255
+        if rival:
+            other = source if rival == "fully_recognized" else row
+            row[8:11] = other[_SPEC_OFFSET:_SPEC_OFFSET + 3]
+        rows.append(bytes(row))
+    table = replace(table, rows=tuple(rows))
+    perf = learning._learn_performance_offsets(table, _CLASS_OFFSET, original.occupancies)
+    assert perf == replace(original, spec_offset=None if rival else _SPEC_OFFSET)
+    layout = learning._performance_layout(learning._LearnedTable(table, None, perf), "test")
+    assert layout is not None
+    for i, row in enumerate(rows):
+        slots = learning._decode_performance_slots(row, 0, layout, retain_raw_extensions=False)
+        assert slots and all(slot.record_is_balanced for slot in slots)
+        for slot in slots:
+            byte = row[_SPEC_OFFSET + slot.slot]
+            assert slot.specialization_code == (None if rival else byte)
+            if rival or byte in (0, 255):
+                assert "specialization" not in slot.to_dict()
+                assert slot.to_dict().get("specialization_raw") == (None if rival else byte)
+
+
 def _zero_draw_tail() -> tuple[learning._RecordTable, tuple[int, ...]]:
     # Independent synthetic geometry, not copied from a captured layout.
     rows = []

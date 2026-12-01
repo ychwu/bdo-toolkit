@@ -9169,7 +9169,7 @@ def show_lahn_leaders(snapshot: SolareLeaderboardSnapshot) -&gt; None:
 <div class="row" data-anchor="a-slot" id="solare-player-stats/a-slot"><dt><span class="name"><code>slot</code></span><span class="type">int</span></dt><dd>Zero-based occupied slot index in the owning record.</dd></div>
 <div class="row" data-anchor="a-primary" id="solare-player-stats/a-primary"><dt><span class="name"><code>primary</code></span><span class="type">bool</span></dt><dd>Independently validated primary slot; <code>True</code> only for occupied slot zero on toolkit-built rows.</dd></div>
 <div class="row" data-anchor="a-player-class" id="solare-player-stats/a-player-class"><dt><span class="name"><code>player_class</code></span><span class="type"><a href="#solare-player-stats/class">SolareClass</a></span></dt><dd>Numeric class code plus best-effort name.</dd></div>
-<div class="row" data-anchor="a-specialization" id="solare-player-stats/a-specialization"><dt><span class="name"><code>specialization</code></span><span class="type"><a href="#solare-player-stats/specialization">SolareSpecialization</a> | None</span></dt><dd>Observed advanced or succession branch.</dd></div>
+<div class="row" data-anchor="a-specialization" id="solare-player-stats/a-specialization"><dt><span class="name"><code>specialization</code></span><span class="type"><a href="#solare-player-stats/specialization">SolareSpecialization</a> | None</span></dt><dd>Decoded branch when recognized. In Python, <code>specialization_code</code> returns the observed byte for either a recognized or unknown branch, or <code>None</code> when its position is unverified.</dd></div>
 <div class="row" data-anchor="a-matches" id="solare-player-stats/a-matches"><dt><span class="name"><code>matches</code></span><span class="type">int | None</span></dt><dd>Matches played in this slot.</dd></div>
 <div class="row" data-anchor="a-wins" id="solare-player-stats/a-wins"><dt><span class="name"><code>wins · draws · losses</code></span><span class="type">int | None</span></dt><dd>Slot outcome totals. Decoding requires their sum to equal <code>matches</code>.</dd></div>
 </dl>
@@ -9217,7 +9217,7 @@ def show_lahn_leaders(snapshot: SolareLeaderboardSnapshot) -&gt; None:
 </section>
 <section class="doc-section sym-break" data-symbol="">
 <h2 class="section-heading" data-anchor="specialization" data-toc="" id="solare-player-stats/specialization"><code>SolareSpecialization</code></h2>
-<aside class="note accent"><p class="note-label">Occupied slots</p><p>The toolkit preserves raw code 0 for Wukong (Ascension) and Shai (Talent). Other classes require code 1 or 2.</p></aside>
+<aside class="note accent"><p class="note-label">Occupied slots</p><p>The toolkit preserves raw code 0 for Wukong (Ascension) and Shai (Talent). For any class, an unrecognized byte at a verified position appears as <code>specialization_raw</code> with the decoded specialization omitted. An ambiguous position leaves both absent. Verified counters and equipment remain available.</p></aside>
 <div class="signature" data-source="src/bdo_toolkit/solare/models.py"><span class="signature-kind">dataclass</span><div class="signature-code"><span class="sig-mod">bdo_toolkit.solare.</span>SolareSpecialization(code: int, branch: str, name: str | None)</div></div>
 <p>The advanced or succession branch used in one class slot.</p>
 <dl class="fields">

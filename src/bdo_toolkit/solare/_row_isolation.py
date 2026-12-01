@@ -17,6 +17,7 @@ from ._detail_learning import (
     _balanced_counter_solution,
     _class_occupancies,
     _learn_overall_class_offset,
+    _learn_spec_offset,
     _RecordTable,
     _LearnedTable,
     _MAX_LEARNED_ELO,
@@ -81,6 +82,10 @@ def _read_table(
     layout = _performance_layout(learned, "isolated")
     if layout is None or perf is None or learned.elo_offset is None:
         return None
+    occupied = _class_occupancies(table.rows, perf.class_offset)
+    if occupied is None:
+        return None
+    layout = replace(layout, spec_offset=_learn_spec_offset(table.rows, perf.class_offset, occupied))
     offsets = _raw_base_candidates(
         learned.records.rows,
         perf.occupancies,
@@ -133,9 +138,6 @@ def _read_table(
                 warn("equipment", slot.slot)
             if slot.matches is None:
                 warn("performance", slot.slot)
-            if slot.specialization is None:
-                warn("specialization", slot.slot)
-                available.discard("performance")
             checked = replace(slot, equipment=gear)
             if entry.classes_played:
                 if len(entry.classes_played) != len(slots):

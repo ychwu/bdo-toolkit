@@ -135,6 +135,13 @@ class SolareClassPerformance:
     skill_addons_raw: Optional[SolareRawSection] = None
 
     equipment: Optional[tuple[SolareEquipment, ...]] = field(default=None, kw_only=True)
+    # Known bytes are already exposed by specialization.code.
+    specialization_raw: Optional[int] = field(default=None, kw_only=True)
+
+    @property
+    def specialization_code(self) -> Optional[int]:
+        """Return the verified wire byte, including an unmapped value."""
+        return self.specialization.code if self.specialization is not None else self.specialization_raw
 
     @property
     def win_rate(self) -> Optional[float]:
@@ -161,6 +168,8 @@ class SolareClassPerformance:
         }
         if self.specialization is not None:
             output["specialization"] = self.specialization.to_dict()
+        elif self.specialization_raw is not None:
+            output["specialization_raw"] = self.specialization_raw
         for key in ("matches", "wins", "draws", "losses"):
             value = getattr(self, key)
             if value is not None:
@@ -641,9 +650,8 @@ def solare_snapshot_id(
                     {
                         "slot": item.slot,
                         "class": item.player_class.code,
-                        "spec": (
-                            item.specialization.code if item.specialization else None
-                        ),
+                        "spec": item.specialization_code,
+                        **({"unknown_spec": True} if item.specialization_raw is not None else {}),
                         "matches": item.matches,
                         "wins": item.wins,
                         "draws": item.draws,
@@ -697,7 +705,8 @@ def solare_snapshot_id(
         # Whole-table omission keeps its historical identity. A field available
         # on only some overall rows must participate in the digest for backfill.
         slot_availability = {
-            (slot.matches is not None, slot.specialization is not None, slot.equipment is not None)
+            (slot.matches is not None, slot.specialization is not None,
+             slot.specialization_raw is not None, slot.equipment is not None)
             for entry in overall_entries for slot in entry.classes_played
         }
         row_availability = {
@@ -731,11 +740,8 @@ def _class_performance_semantics(
     output: dict[str, object] = {
         "slot": performance.slot,
         "class": performance.player_class.code,
-        "spec": (
-            performance.specialization.code
-            if performance.specialization is not None
-            else None
-        ),
+        "spec": performance.specialization_code,
+        **({"unknown_spec": True} if performance.specialization_raw is not None else {}),
         "matches": performance.matches,
         "wins": performance.wins,
         "draws": performance.draws,
@@ -781,9 +787,9 @@ def _available_overall_details_agree(
             or overall_slot.player_class.code != class_slot.player_class.code
         ):
             return False
-        if overall_slot.specialization is not None and (
-            class_slot.specialization is None
-            or overall_slot.specialization.code != class_slot.specialization.code
+        if overall_slot.specialization_code is not None and (
+            overall_slot.specialization != class_slot.specialization
+            or overall_slot.specialization_code != class_slot.specialization_code
         ):
             return False
         if overall_slot.equipment is not None and overall_slot.equipment != class_slot.equipment:
