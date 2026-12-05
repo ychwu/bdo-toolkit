@@ -362,6 +362,45 @@ def test_nested_activity_is_rejected_and_following_real_frame_survives(
     assert events[0].extra["stream_sequence"] == 285
 
 
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_nested_oversized_storage_header_cannot_delay_mob_receipts(fragmented):
+    collector = _EventCollector(
+        server_ports=(8889,), opcode_profile=framing_profile(),
+        event_filter=EventFilter(event_types={"item_received"}, sources={"Mob Drop"}),
+    )
+    feed_collector(collector, b"\x05\x00\x00\x77\x77")
+    collector.engine.service_gaps(1001.0)
+    outer = bytearray(180)
+    outer[:5] = b"\xb4\x00\x00\x77\x77"
+    outer[20:25] = b"\xff\xff\x00\x33\x33"
+    drop = bytearray(framing_message(0x2222))
+    drop[12:16] = bytes.fromhex("85fa5745")
+    payload = bytes(outer + drop + drop)
+    pieces = (
+        (payload[:80], payload[80:220], payload[220:300], payload[300:])
+        if fragmented else (payload,)
+    )
+    sequence = 105
+    for index, piece in enumerate(pieces):
+        feed_collector(collector, piece, sequence=sequence, timestamp=1001.0 + index)
+        sequence += len(piece)
+    # Both receipts must be available immediately, with their completion time.
+    assert [(e.extra["stream_sequence"], e.timestamp) for e in collector.drain_events()] == [
+        (285, 1003.0 if fragmented else 1001.0),
+        (381, 1004.0 if fragmented else 1001.0),
+    ]
+    assert finish_collector(collector) == []
+
+
+def test_first_generic_anchor_cannot_override_an_earlier_incomplete_target():
+    collector = _EventCollector(server_ports=(8889,), opcode_profile=framing_profile())
+    # At attachment the generic scanner can anchor on a complete preview
+    # inside a fragmented transfer. It has no framing evidence for the prefix.
+    fragment = b"\xff\xff\x00\x33\x33" + framing_message(0x1111)
+    feed_collector(collector, fragment)
+    assert finish_collector(collector) == []
+
+
 @pytest.mark.parametrize("opcode", [0x1111, 0x2222, 0x3333])
 def test_retransmitted_outer_payload_does_not_create_a_new_frame_boundary(opcode):
     collector = _EventCollector(server_ports=(8889,), opcode_profile=framing_profile())

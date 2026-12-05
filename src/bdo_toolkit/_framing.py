@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import Callable, Iterable, Optional
 
 from ._record_geometry import fields_fit_record, infer_repeat_stride, uniform_stride
@@ -349,12 +350,22 @@ class FrameCollectorScanner:
         self._frame_index = 0
         self._synchronized = False
         self._framed_stream_start: Optional[int] = None
+        self._target_starts: list[int] = []
 
     def reset(self) -> None:
         self._buffer.clear()
         self._buffer_start_sequence = None
         self._synchronized = False
         self._framed_stream_start = None
+        self._target_starts.clear()
+
+    def crosses_target_boundary(self, start: int, end: int) -> bool:
+        """Does this candidate straddle a target framed during the current feed?"""
+        if self._framed_stream_start is None or start < self._framed_stream_start:
+            # A midstream anchor cannot disprove an earlier unframed prefix.
+            return False
+        index = bisect_right(self._target_starts, start)
+        return index < len(self._target_starts) and self._target_starts[index] < end
 
     def can_anchor_at_start(self, data: bytes) -> bool:
         """Return whether byte zero is an evidence-backed frame boundary."""
@@ -379,12 +390,13 @@ class FrameCollectorScanner:
         )
 
     def feed(self, data: bytes, context: PacketContext) -> None:
+        self._target_starts.clear()
         if not data:
             return
         if not self._buffer:
             self._buffer_start_sequence = context.stream_start
         self._buffer.extend(data)
-        self._scan(context)
+        self._scan(context, remember_targets=bool(self._known_opcodes))
 
     def scan_standalone(self, data: bytes, context: PacketContext) -> None:
         if not data:
@@ -425,7 +437,7 @@ class FrameCollectorScanner:
         if not self._buffer:
             self._buffer_start_sequence = None
 
-    def _scan(self, context: PacketContext) -> None:
+    def _scan(self, context: PacketContext, *, remember_targets: bool = False) -> None:
         while len(self._buffer) >= 5:
             if not self._synchronized:
                 candidate_start = self._find_synchronization_candidate()
@@ -459,6 +471,13 @@ class FrameCollectorScanner:
                 stream_sequence=self._buffer_start_sequence,
             )
             self._frame_index += 1
+            if (
+                remember_targets
+                and frame.stream_sequence is not None
+                and frame.flag == 0
+                and frame.opcode in self._known_opcodes
+            ):
+                self._target_starts.append(frame.stream_sequence)
             self._callback(frame)
             self._discard_prefix(message_length)
 
@@ -553,13 +572,16 @@ class TargetMessageScanner:
                 signature_at = data.find(signature, signature_at + 1)
         return False
 
-    def feed(self, data: bytes, context: PacketContext) -> None:
+    def feed(
+        self, data: bytes, context: PacketContext,
+        *, framing: Optional[FrameCollectorScanner] = None,
+    ) -> None:
         if not data:
             return
         if not self._buffer:
             self._buffer_start_sequence = context.stream_start
         self._buffer.extend(data)
-        self._scan(context)
+        self._scan(context, framing=framing)
 
     def scan_standalone(self, data: bytes, context: PacketContext) -> None:
         if not data:
@@ -583,7 +605,9 @@ class TargetMessageScanner:
         if not self._buffer:
             self._buffer_start_sequence = None
 
-    def _scan(self, context: PacketContext) -> None:
+    def _scan(
+        self, context: PacketContext, *, framing: Optional[FrameCollectorScanner] = None,
+    ) -> None:
         while True:
             complete_candidates: list[tuple[int, int, EventSpec]] = []
             incomplete_candidate: Optional[tuple[int, int, EventSpec]] = None
@@ -605,6 +629,13 @@ class TargetMessageScanner:
                     message_length = int.from_bytes(
                         self._buffer[message_start : message_start + 2], "little"
                     )
+                    # An opcode-shaped payload can claim bytes belonging to
+                    # later top-level targets. Waiting for it would timestamp
+                    # those targets on a later feed and lose their boundary proof.
+                    if framing is not None and self._buffer_start_sequence is not None:
+                        start = self._buffer_start_sequence + message_start
+                        if framing.crosses_target_boundary(start, start + message_length):
+                            continue
                     for spec in specs:
                         if not (
                             spec.min_message_length

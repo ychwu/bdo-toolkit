@@ -55,7 +55,7 @@ class _TeeScanner:
             self._tap.feed(data, context)
         if self._unhinted_tap is not None:
             self._unhinted_tap.feed(data, context)
-        self._primary.feed(data, context)
+        self._primary.feed(data, context, framing=self._tap)
 
     def scan_standalone(self, data, context) -> None:
         if self._stream_observer is not None:
