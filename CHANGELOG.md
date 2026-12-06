@@ -6,6 +6,17 @@ All notable released changes to `bdo-toolkit` are documented here.
 
 No unreleased changes yet.
 
+## 1.1.9 - 2026-12-06
+
+This patch prevents unrelated traffic from hiding item pickups and storage updates.
+
+### Fixed
+
+- Preserve item events and their timestamps in live capture and replay when
+  bytes inside an unrelated message resemble a long inventory or storage
+  message. This restores affected grind loot and storage updates without
+  requiring a new profile or changes to application code.
+
 ## 1.1.8 - 2026-12-01
 
 This release preserves verified Solare details when specialization is unavailable.
