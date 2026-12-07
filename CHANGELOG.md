@@ -6,6 +6,32 @@ All notable released changes to `bdo-toolkit` are documented here.
 
 No unreleased changes yet.
 
+## 1.2.0 - 2026-12-07
+
+This release adds gathering receipts and improves XP tracking through level-ups.
+
+### Added
+
+- Track gathering receipts in `GrindSession` with `track_gathering=True`,
+  alongside mob drops and any enabled XP and Agris readings in one passive
+  capture. Item receipts retain their source so applications can keep gathering
+  and grind totals separate. The default item stream still delivers mob drops.
+
+### Changed
+
+- Preview XP level-ups and recover from inconsistent party readings. Live XP,
+  replay and `GrindSession` use the existing numeric profile for solo and party
+  tracking. Plausible level-ups appear immediately as provisional readings
+  with estimated net totals. Isolated malformed or incompatible balances no
+  longer terminate XP tracking. Ownership remains numerically inferred;
+  indistinguishable party activity can still be misassigned.
+- **XP compatibility:** serialized XP readings now use schema version `2` and
+  include `provisional`; readings and status use scope `numeric-inferred`.
+  Update consumers to accept these fields and values. Provisional readings
+  carry no bookable delta: book only the resolving reading's delta from the
+  last confirmed balance. Status also exposes unresolved jumps through
+  `pending_review`.
+
 ## 1.1.9 - 2026-12-06
 
 This patch prevents unrelated traffic from hiding item pickups and storage updates.
