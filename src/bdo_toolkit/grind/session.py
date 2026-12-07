@@ -11,7 +11,7 @@ from .models import GrindCaptureHealth, GrindEvent, GrindStatus
 
 
 class GrindSession(ObservationSession[GrindEvent, GrindStatus]):
-    """Confirmed mob receipts plus optional profile-based Agris and solo XP.
+    """Mob receipts plus optional gathering receipts, profile-based Agris and solo XP.
 
     One capture, TCP reassembly owner and bounded event stream. Disabled readers
     are not constructed. No discovery, implicit fetch, writes, kill attribution,
@@ -20,14 +20,16 @@ class GrindSession(ObservationSession[GrindEvent, GrindStatus]):
     """
 
     def __init__(self, *, profile: OpcodeProfile, track_xp: bool = False,
-                 track_agris: bool = False, expected_maximum_points: int | None = None,
+                 track_agris: bool = False, track_gathering: bool = False,
+                 expected_maximum_points: int | None = None,
                  live_options: LiveCaptureOptions | None = None,
                  capture_seconds: float | None = None, save_pcap: str | Path | None = None) -> None:
         if live_options is not None and not isinstance(live_options, LiveCaptureOptions):
             raise TypeError("live_options must be LiveCaptureOptions or None")
         options = live_options or LiveCaptureOptions()
         pipeline = GrindPipeline(profile=profile, track_xp=track_xp, track_agris=track_agris,
-            expected_maximum_points=expected_maximum_points, ports=options.ports, publish=self._publish)
+            track_gathering=track_gathering, expected_maximum_points=expected_maximum_points,
+            ports=options.ports, publish=self._publish)
         self._pipeline = pipeline
         super().__init__(label="Grind", snapshot=pipeline.snapshot, manager=pipeline,
             refresh=lambda now: None, live_options=options, capture_seconds=capture_seconds,

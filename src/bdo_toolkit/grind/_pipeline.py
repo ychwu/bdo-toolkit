@@ -15,12 +15,14 @@ from .models import GrindEvent, GrindFeatureError, GrindStatus
 
 class GrindPipeline:
     def __init__(self, *, profile: OpcodeProfile, track_xp: bool, track_agris: bool,
-                 expected_maximum_points: int | None, ports: tuple[int, ...],
+                 track_gathering: bool, expected_maximum_points: int | None, ports: tuple[int, ...],
                  publish: Callable[[GrindEvent], None], live: bool = True) -> None:
         if not isinstance(profile, OpcodeProfile):
             raise TypeError("profile must be a loaded OpcodeProfile")
         if type(track_xp) is not bool or type(track_agris) is not bool:
             raise TypeError("track_xp and track_agris must be booleans")
+        if type(track_gathering) is not bool:
+            raise TypeError("track_gathering must be a boolean")
         if track_agris and expected_maximum_points is None:
             raise ValueError("expected_maximum_points is required when track_agris=True")
         if not track_agris and expected_maximum_points is not None:
@@ -33,9 +35,12 @@ class GrindPipeline:
         self.agris = (AgrisTracker(expected_maximum_points=expected_maximum_points,
                         profile_layout=agris_layout(profile), on_balance=publish)
                       if track_agris and expected_maximum_points is not None else None)
+        receipt_sources = {"Mob Drop"}
+        if track_gathering:
+            receipt_sources.add("Gathering")
         self.collector = _EventCollector(
             server_ports=ports, opcode_profile=profile,
-            event_filter=EventFilter(event_types={"item_received"}, sources={"Mob Drop"}),
+            event_filter=EventFilter(event_types={"item_received"}, sources=receipt_sources),
             on_event=publish,
             _unhinted_frame_observer=self._observe if track_xp or track_agris else None,
             _flow_close_observer=self._close_flow,

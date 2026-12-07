@@ -1,4 +1,4 @@
-"""One passive grind stream: confirmed mob drops, optional Agris and solo XP."""
+"""One passive capture for mob drops, gathering receipts, and optional Agris and solo XP."""
 import argparse
 import sys
 
@@ -27,6 +27,7 @@ def main() -> None:
         print("First XP update is the baseline, not a measured gain.", file=sys.stderr)
     print("Stop before switching characters. Updates are not correlated to individual kills.", file=sys.stderr)
     session = GrindSession(profile=profile, track_xp=args.xp, track_agris=args.agris,
+        track_gathering=True,
         expected_maximum_points=args.agris_cap, capture_seconds=args.seconds, save_pcap=args.save_pcap,
         live_options=LiveCaptureOptions(interface=args.interface, local_ip=args.local_ip))
     with session:
@@ -34,7 +35,7 @@ def main() -> None:
         try:
             for event in session.events():
                 if isinstance(event, BDOEvent):
-                    print(f"DROP | item {event.item_id} | +{event.quantity:,}")
+                    print(f"{event.source} | item {event.item_id} | +{event.quantity:,}")
                 elif isinstance(event, XPReading):
                     delta = "baseline" if event.delta_xp is None else f"{event.delta_xp:+,}"
                     print(f"XP | Lv {event.level} | {event.current_xp:,}/{event.required_xp:,} "

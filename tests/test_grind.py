@@ -15,6 +15,7 @@ from bdo_toolkit.grind import _pipeline as pipeline_module
 from bdo_toolkit.grind._pipeline import GrindPipeline
 from bdo_toolkit.profiles import ProfileError
 from bdo_toolkit.xp import XPReading, replay_xp
+from _support.packets import loot_preview_frame
 from test_agris_profiles import LAYOUT as AGRIS
 from test_agris_session import FakeCapture, frames as agris_frames, wait_stopped
 from test_xp import LAYOUT as XP, FLOW, frame as xp_frame
@@ -26,7 +27,9 @@ def profile(tmp_path):
     path = tmp_path / "profile.json"
     path.write_text(json.dumps({"version": 1, "profile_active": True,
         "specs": {"INVENTORY_TRANSFER": [{"opcode": "0x194A", "length": 254,
-            "item_id_offset": 31, "quantity_offset": 35, "context_offset": 27}]},
+            "item_id_offset": 31, "quantity_offset": 35, "context_offset": 27}],
+            "LOOT_PREVIEW": [{"opcode": "0x1643", "length": 244,
+                "item_id_offset": 23, "quantity_offset": 27}]},
         "xp": XP.to_dict(), "agris": AGRIS.to_dict()}))
     return load_opcode_profile(path)
 
@@ -74,8 +77,8 @@ def packets(messages, *, fragmented=False):
     return decoded
 
 
-def pipeline(profile, output, *, xp=True, agris=True, live=False):
-    return GrindPipeline(profile=profile, track_xp=xp, track_agris=agris,
+def pipeline(profile, output, *, xp=True, agris=True, gathering=False, live=False):
+    return GrindPipeline(profile=profile, track_xp=xp, track_agris=agris, track_gathering=gathering,
         expected_maximum_points=100000 if agris else None, ports=(8889,), publish=output.append, live=live)
 
 
@@ -111,11 +114,15 @@ def test_disabled_readers_never_construct_or_discover(profile, monkeypatch):
         raise AssertionError("disabled reader was constructed")
     monkeypatch.setattr(pipeline_module, "XPTracker", forbidden)
     monkeypatch.setattr(pipeline_module, "AgrisTracker", forbidden)
-    owner = pipeline(replace(profile, xp=None, agris=None), [], xp=False, agris=False)
+    rows = []
+    owner = pipeline(replace(profile, xp=None, agris=None), rows, xp=False, agris=False, gathering=True)
     handler = make_packet_handler(owner)
-    for p in packets(traffic()):
+    for p in packets([*traffic(), drop(7005, 6, context="0471ee0e")]):
         handler(p)
     owner.finish()
+    assert [(row.source, row.item_id) for row in rows] == [
+        ("Mob Drop", 7003), ("Mob Drop", 7004), ("Gathering", 7005),
+    ]
     assert owner.xp is None and owner.agris is None
     assert owner.collector._tracker is None  # No storage-origin discovery graph.
 
@@ -182,7 +189,8 @@ def session(profile, **kwargs):
                         expected_maximum_points=100000, **kwargs)
 
 
-def test_live_one_capture_and_reassembly_deadline_and_clean_stop(profile, fake, monkeypatch):
+@pytest.mark.parametrize("gathering", [None, True])
+def test_live_one_capture_and_reassembly_deadline_and_clean_stop(profile, fake, monkeypatch, gathering):
     from bdo_toolkit import _engine
     managers = []
     original = _engine.FlowManager
@@ -191,17 +199,29 @@ def test_live_one_capture_and_reassembly_deadline_and_clean_stop(profile, fake, 
         managers.append(result)
         return result
     monkeypatch.setattr(_engine, "FlowManager", factory)
-    owner = session(profile, capture_seconds=.02)
+    messages = traffic()
+    messages[4:4] = [loot_preview_frame(7005, 6), drop(7005, 6, context="0471ee0e")]
+    fake[0].input_packets = packets(messages)
+    options = {} if gathering is None else {"track_gathering": gathering}
+    owner = session(profile, capture_seconds=.02, **options)
     assert owner.status.xp.reading is None
     with owner:
         wait_stopped(owner)
         rows = list(owner.events())
     assert len(fake[1]) == len(managers) == 1
-    assert len(rows) == 7
+    expected_receipts = [("Mob Drop", 7003, 3), ("Mob Drop", 7004, 2)]
+    if gathering:
+        expected_receipts.insert(1, ("Gathering", 7005, 6))
+    receipts = [r for r in rows if isinstance(r, BDOEvent)]
+    assert [(r.source, r.item_id, r.quantity) for r in receipts] == expected_receipts
+    assert all(r.event_type == "item_received" for r in receipts)
+    assert not any(isinstance(r, GrindFeatureError) for r in rows)
+    assert [r.current_xp for r in rows if isinstance(r, XPReading)] == [900, 950, 30]
+    assert [r.remaining_points for r in rows if isinstance(r, AgrisBalance)] == [99960, 99920]
     assert owner.status.xp.reading.net_xp == 130
     assert owner.status.agris.balance.remaining_points == 99920
     assert owner.health.capture_is_clean
-    assert owner.health.packets_processed == len(traffic()) + 1
+    assert owner.health.packets_processed == len(fake[0].input_packets)
     assert fake[1][0].stop_calls == 1
     assert owner.stop_reason == "duration"
     with pytest.raises(RuntimeError, match="single-use"):
@@ -217,6 +237,7 @@ def test_preflight_missing_layouts_and_bad_options(profile, fake):
         ({"profile": profile, "track_agris": True}, ValueError),
         ({"profile": profile, "expected_maximum_points": 100000}, ValueError),
         ({"profile": profile, "track_xp": 1}, TypeError),
+        ({"profile": profile, "track_gathering": 1}, TypeError),
         ({"profile": profile, "live_options": {}}, TypeError),
     ]:
         with pytest.raises(error):
