@@ -1,4 +1,4 @@
-"""Private bounded observation-session lifecycle shared by Agris and solo XP."""
+"""Private bounded observation-session lifecycle shared by Agris, XP and GrindSession."""
 from __future__ import annotations
 
 from collections.abc import Iterator

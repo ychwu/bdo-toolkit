@@ -11,7 +11,7 @@ from .models import GrindCaptureHealth, GrindEvent, GrindStatus
 
 
 class GrindSession(ObservationSession[GrindEvent, GrindStatus]):
-    """Mob receipts plus optional gathering receipts, profile-based Agris and solo XP.
+    """Mob receipts plus optional gathering receipts, profile-based Agris and XP.
 
     One capture, TCP reassembly owner and bounded event stream. Disabled readers
     are not constructed. No discovery, implicit fetch, writes, kill attribution,

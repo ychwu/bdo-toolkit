@@ -103,7 +103,8 @@ def test_replay_parity_all_feature_combinations(profile, tmp_path, xp, agris, fr
     assert [r for r in rows if isinstance(r, XPReading)] == expected_xp
     assert [r for r in rows if isinstance(r, AgrisBalance)] == expected_agris
     if xp:
-        assert [r.delta_xp for r in expected_xp] == [None, 50, 80]
+        assert [r.delta_xp for r in expected_xp] == [None, 50, None]
+        assert expected_xp[-1].provisional and expected_xp[-1].net_xp == 130
     assert owner.snapshot().status == "ready"
     assert (owner.snapshot().xp is None) == (not xp)
     assert (owner.snapshot().agris is None) == (not agris)
@@ -141,9 +142,8 @@ def test_enabled_readers_never_search_or_refresh_discovery(profile, monkeypatch)
     assert len(rows) == 7
 
 
-@pytest.mark.parametrize("feature", ["xp", "agris"])
-def test_feature_failure_is_latched_and_other_readers_continue(profile, feature):
-    bad = xp_frame(current=1000).message if feature == "xp" else list(agris_frames((100001,)))[0].message
+def test_agris_failure_is_latched_and_other_readers_continue(profile):
+    bad = list(agris_frames((100001,)))[0].message
     rows = []
     owner = pipeline(profile, rows)
     handler = make_packet_handler(owner)
@@ -152,15 +152,13 @@ def test_feature_failure_is_latched_and_other_readers_continue(profile, feature)
         handler(p)
     owner.finish()
     errors = [r for r in rows if isinstance(r, GrindFeatureError)]
-    assert len(errors) == 1 and errors[0].feature == feature
+    assert len(errors) == 1 and errors[0].feature == "agris"
     assert errors[0].to_dict()["event_type"] == "grind_feature_error"
     status = owner.snapshot()
     assert status.status == "degraded"
-    failed = status.xp if feature == "xp" else status.agris
-    assert failed.status == "invalid"
-    assert (failed.reading if feature == "xp" else failed.balance) is None
+    assert status.agris.status == "invalid" and status.agris.balance is None
     assert len([r for r in rows if isinstance(r, BDOEvent)]) == 4
-    assert (status.agris if feature == "xp" else status.xp).status == "tracking"
+    assert status.xp.status == "tracking"
 
 
 @pytest.fixture
@@ -383,7 +381,7 @@ def test_raw_capture_then_replay_matches_and_closes(profile, fake, tmp_path):
 
 
 def test_feature_error_event_overflow_is_shared_loss(profile, fake):
-    fake[0].input_packets = packets([xp_frame().message, xp_frame(current=1000).message])
+    fake[0].input_packets = packets([xp_frame().message, list(agris_frames((100001,)))[0].message])
     owner = session(profile, capture_seconds=.02, live_options=LiveCaptureOptions(event_queue_size=1))
     try:
         owner.start()
@@ -412,16 +410,19 @@ def test_failure_arriving_during_dequeue_wins(profile, fake, monkeypatch):
     assert owner.status.status == "invalid"
 
 
-def test_optional_error_is_delivered_live_without_stopping_items(profile, fake):
-    fake[0].input_packets = packets([xp_frame().message, xp_frame(current=1000).message, drop()])
+def test_false_level_up_and_malformed_reading_recover_during_live_grind(profile, fake):
+    preview = xp_frame(5, required=2000, level=20).message
+    fake[0].input_packets = packets([xp_frame(975).message, xp_frame(990).message, preview, preview,
+                                     xp_frame(current=1000).message, drop(), xp_frame(995).message])
     owner = session(profile, capture_seconds=.02)
     with owner:
         wait_stopped(owner)
         rows = list(owner.events())
-    assert [type(r) for r in rows] == [XPReading, GrindFeatureError, BDOEvent]
-    assert owner.status.status == "degraded" and owner.error is None
-    assert owner.status.xp.reading is None
-    assert owner.health.capture_is_clean  # Decoder compatibility is separate.
+    assert [type(r) for r in rows] == [XPReading, XPReading, XPReading, BDOEvent, XPReading]
+    assert (rows[2].level, rows[2].net_xp, rows[2].provisional) == (20, 30, True)
+    assert (rows[-1].level, rows[-1].delta_xp, rows[-1].net_xp, rows[-1].provisional) == (19, 5, 20, False)
+    assert owner.status.status == "ready" and owner.status.xp.status == "tracking"
+    assert owner.health.capture_is_clean
 
 
 def test_incomplete_cleanup_retry_preserves_failure(profile, fake, monkeypatch):

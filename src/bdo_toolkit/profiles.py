@@ -23,7 +23,7 @@ class ProfileError(ValueError):
 
 @dataclass(frozen=True)
 class XPProfileLayout:
-    """Solo-only numeric XP geometry, never a player identifier or balance.
+    """Numeric XP geometry shared by solo and party tracking.
 
     Level is a logical uint8 (supported levels 1..75); both XP counters are
     uint64 little endian. This does not assert the server's level storage width.
@@ -64,7 +64,7 @@ def _xp_layout(value: object) -> XPProfileLayout | None:
         return None
     keys = {"opcode", "message_length", "level_offset", "current_offset", "required_offset", "flag", "encoding"}
     if not isinstance(value, dict) or value.keys() != keys:
-        raise ProfileError("xp must contain exactly the solo numeric layout fields")
+        raise ProfileError("xp must contain exactly the numeric XP layout fields")
     return XPProfileLayout(**{**value, "opcode": _profile_opcode(value["opcode"], "xp.opcode")})
 
 

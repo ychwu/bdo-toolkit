@@ -1,4 +1,4 @@
-"""Streaming offline solo XP replay; no implicit profile selection."""
+"""Streaming offline XP replay; no implicit profile selection."""
 from collections import deque
 from collections.abc import Generator, Iterable, Iterator
 from dataclasses import replace
@@ -39,7 +39,7 @@ class XPReplay(Iterator[XPReading]):
     @property
     def status(self) -> XPStatus:
         status = self._tracker.snapshot()
-        return replace(status, status="invalid", reading=None, reason=str(self._error)) if self._error else status
+        return replace(status, status="invalid", reading=None, pending_review=None, reason=str(self._error)) if self._error else status
 
     @property
     def health(self) -> XPCaptureHealth:

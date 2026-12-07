@@ -1,4 +1,4 @@
-"""Public solo XP API: profile authority, accounting, replay and live ownership."""
+"""Public XP API coverage for profiles, solo and party accounting, replay, and live sessions."""
 from dataclasses import replace
 import hashlib
 import json
@@ -46,33 +46,47 @@ def test_accounting_duplicates_losses_and_rollover():
     assert tracker.snapshot().status == "waiting"
     for f in [frame(900), frame(950), frame(950, at=2), frame(30, required=2000, level=20), frame(20, required=2000, level=20)]:
         tracker.observe(f)
-    assert [r.delta_xp for r in updates] == [None, 50, 80, -10]
+    assert [r.delta_xp for r in updates] == [None, 50, None, 70]
     assert [r.net_xp for r in updates] == [0, 50, 130, 120]
     assert updates[-1].percentage == 1.0
-    assert updates[0].to_dict()["scope"] == "solo-unverified"
+    assert updates[0].to_dict()["scope"] == "numeric-inferred"
+    assert updates[2].to_dict()["schema_version"] == 2
+    assert updates[2].to_dict()["provisional"] is True
     with pytest.raises(AttributeError):
         updates[0].current_xp = 0
 
 
 @pytest.mark.parametrize("changes", [dict(level=0), dict(level=76), dict(current=1000), dict(required=0),
-    dict(at=float("nan")), dict(level=21), dict(level=18), dict(required=2000), dict(epoch=2),
+    dict(at=float("nan")), dict(level=21), dict(level=18), dict(required=2000),
     dict(flow=FlowKey("192.0.2.3", 8889, "192.0.2.2", 40001))])
-def test_corruption_and_discontinuities_withdraw_authority(changes):
+def test_bad_reading_preserves_anchor_and_next_gain(changes):
+    rows = []
+    tracker = XPTracker(LAYOUT, rows.append)
+    tracker.observe(frame(90))
+    tracker.observe(frame(100))
+    tracker.observe(frame(**changes))
+    tracker.observe(frame(125))
+    assert [r.current_xp for r in rows] == [90, 100, 125]
+    assert rows[-1].delta_xp == 25 and rows[-1].net_xp == 35
+    assert tracker.snapshot().status == "tracking"
+
+
+def test_owned_connection_epoch_change_still_invalidates():
     tracker = XPTracker(LAYOUT, lambda reading: None)
     tracker.observe(frame())
     with pytest.raises(XPTrackingError):
-        tracker.observe(frame(**changes))
-    assert tracker.snapshot().status == "invalid" and tracker.snapshot().reading is None
-    with pytest.raises(XPTrackingError):
-        tracker.observe(frame())
+        tracker.observe(frame(epoch=2))
+    assert tracker.snapshot().status == "invalid"
 
 
 def test_shape_mismatch_and_no_implicit_opcode_fallback():
-    tracker = XPTracker(LAYOUT, lambda reading: None)
+    rows = []
+    tracker = XPTracker(LAYOUT, rows.append)
     tracker.observe(frame(layout=replace(LAYOUT, opcode=0x1234)))
-    assert tracker.reading is None
-    with pytest.raises(XPTrackingError, match="shape"):
-        tracker.observe(frame(layout=replace(LAYOUT, message_length=61)))
+    tracker.observe(frame(layout=replace(LAYOUT, message_length=61)))
+    assert not rows
+    tracker.observe(frame())
+    assert len(rows) == 1
 
 
 def test_uint64_and_logical_level_byte():
@@ -204,13 +218,12 @@ def test_offline_stream_and_same_decoding(tmp_path):
         assert replay.health.pcap_dropped is None
 
 
-def test_replay_error_hides_partial_state(tmp_path):
+def test_replay_discards_invalid_snapshot_and_continues(tmp_path):
     path = tmp_path / "capture.pcap"
-    write_capture(path, [frame(100), frame(1200, at=2)])
+    write_capture(path, [frame(100), frame(1200, at=2), frame(140, at=3)])
     with replay_xp(path, profile=load_opcode_profile(profile_file(tmp_path))) as replay:
-        with pytest.raises(XPTrackingError):
-            list(replay)
-        assert replay.status.reading is None
+        assert [r.net_xp for r in replay] == [0, 40]
+        assert replay.status.status == "tracking"
 
 
 def test_private_high_level_and_rollover_with_public_replay(tmp_path):
@@ -227,3 +240,71 @@ def test_private_high_level_and_rollover_with_public_replay(tmp_path):
         with replay_xp(catalog.capture_path(cid), profile=profile) as replay:
             rows = list(replay)
             assert (rows[-1].level, rows[-1].current_xp, rows[-1].net_xp) == (level, current, net)
+
+
+@pytest.mark.parametrize("cid,geometry,levels,net,provisional", [
+    ("combat--party-shared-xp-level21--4beb2d8b2c", (0x18C0, 60, 9, 14, 30), [16] * 6, 12785, False),
+    ("combat--party-levelup21-to22--5ab45c0be8", (0x0D18, 56, 18, 5, 47), [18] * 7, 29692, False),
+    ("combat--party-levelup-restart--d44194d220", (0x1283, 65, 49, 37, 57), [63] * 4, 48, False),
+    ("combat--level-transition--e67455d75c", (0x1AB7, 55, 17, 42, 34), [13, 13, 14, 14], 8283, False),
+    ("combat--self-levelup18-to19--e5369e6d8e", (0x0D18, 56, 18, 5, 47), [18, 18, 19], 17157, True),
+])
+def test_guard_replays_recorded_party_and_solo(tmp_path, cid, geometry, levels, net, provisional):
+    from fixture_paths import capture_catalog
+    catalog = capture_catalog()
+    if not catalog.installed or not catalog.capture_path(cid, required=False).is_file():
+        pytest.skip("Private XP capture unavailable")
+    profile = load_opcode_profile(profile_file(tmp_path, XPProfileLayout(*geometry)))
+    with replay_xp(catalog.capture_path(cid), profile=profile) as replay:
+        rows = list(replay)
+        assert replay.status.status == "tracking"
+    assert [r.level for r in rows] == levels
+    assert rows[-1].net_xp == net and rows[-1].provisional is provisional
+    assert sum(r.delta_xp or 0 for r in rows) == (7586 if provisional else net)
+
+
+def test_held_rollover_then_distinct_update_and_multi_level_review():
+    rows = []
+    tracker = XPTracker(LAYOUT, rows.append)
+    for packet in [frame(100), frame(105), frame(5, level=20), frame(5, level=20)]:
+        tracker.observe(packet)
+    assert len(rows) == 2 and tracker.snapshot().pending_review.current_xp == 5
+    tracker.observe(frame(12, level=20))
+    assert rows[-1].net_xp == 912 and not rows[-1].provisional
+    tracker.observe(frame(3, level=22))
+    assert tracker.snapshot().pending_review.level == 22 and rows[-1].level == 20
+    tracker.observe(frame(15, level=20))
+    assert rows[-1].delta_xp == 3 and tracker.snapshot().pending_review is None
+
+
+def test_teammate_first_duplicate_then_local_baseline_and_gain():
+    rows = []
+    tracker = XPTracker(LAYOUT, rows.append)
+    for f in [frame(1, level=9), frame(1, level=9), frame(100, level=63), frame(116, level=63)]:
+        tracker.observe(f)
+    assert [(r.level, r.provisional, r.net_xp) for r in rows] == [(9, True, 0), (63, True, 0), (63, False, 16)]
+
+
+def test_cold_plausible_rollover_uses_first_balance_and_ignores_duplicates():
+    rows = []
+    tracker = XPTracker(LAYOUT, rows.append)
+    for packet in [frame(990), frame(5, level=20), frame(5, level=20), frame(990), frame(20, level=20)]:
+        tracker.observe(packet)
+    assert [(r.provisional, r.delta_xp, r.net_xp) for r in rows] == [(True, None, 0), (True, None, 15), (False, 30, 30)]
+
+
+def test_cold_unlikely_level_change_recovers_without_booking_foreign_baseline():
+    rows = []
+    tracker = XPTracker(LAYOUT, rows.append)
+    for packet in [frame(1), frame(650, level=20), frame(660, level=20)]:
+        tracker.observe(packet)
+    assert [(r.level, r.delta_xp, r.net_xp) for r in rows] == [(19, None, 0), (20, 10, 10)]
+
+
+def test_conflicting_preview_requirement_can_be_replaced_by_valid_updates():
+    rows = []
+    tracker = XPTracker(LAYOUT, rows.append)
+    for packet in [frame(975), frame(990), frame(5, 1234, 20), frame(5, 2000, 20), frame(12, 2000, 20)]:
+        tracker.observe(packet)
+    assert [r.provisional for r in rows] == [True, False, True, True, False]
+    assert rows[-1].net_xp == 37 and rows[-1].delta_xp == 22

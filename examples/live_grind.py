@@ -1,4 +1,4 @@
-"""One passive capture for mob drops, gathering receipts, and optional Agris and solo XP."""
+"""One passive capture for mob drops, gathering receipts, and optional Agris and XP."""
 import argparse
 import sys
 
@@ -11,7 +11,7 @@ from bdo_toolkit.xp import SOLO_WARNING, XPReading
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True)
-    parser.add_argument("--xp", action="store_true", help="enable experimental solo XP using the saved layout")
+    parser.add_argument("--xp", action="store_true", help="enable experimental XP using the saved layout")
     parser.add_argument("--agris", action="store_true", help="enable Agris using the saved layout")
     parser.add_argument("--agris-cap", type=int, help="your known Agris maximum; required with --agris")
     parser.add_argument("--interface")
@@ -37,7 +37,7 @@ def main() -> None:
                 if isinstance(event, BDOEvent):
                     print(f"{event.source} | item {event.item_id} | +{event.quantity:,}")
                 elif isinstance(event, XPReading):
-                    delta = "baseline" if event.delta_xp is None else f"{event.delta_xp:+,}"
+                    delta = "provisional" if event.provisional else "baseline" if event.delta_xp is None else f"{event.delta_xp:+,}"
                     print(f"XP | Lv {event.level} | {event.current_xp:,}/{event.required_xp:,} "
                           f"({event.percentage:.3f}%) | change {delta} | net {event.net_xp:+,}")
                 elif isinstance(event, AgrisBalance):

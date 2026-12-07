@@ -1,4 +1,4 @@
-"""Public single-use solo XP capture with explicit profile authority."""
+"""Public single-use XP capture with explicit profile authority."""
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,10 +12,10 @@ from .models import XPCaptureHealth, XPReading, XPStatus
 
 
 class LiveXPSession(ObservationSession[XPReading, XPStatus]):
-    """Solo-only XP readings from a maintainer-calibrated profile.
+    """Numeric XP readings from a maintainer-calibrated profile.
 
     No calibration, implicit fetching, profile writes or player identification.
-    Stop before switching characters or entering a party. First reading is the
+    Stop before switching characters. First reading is the
     baseline (delta None/net zero); no earlier XP gain is inferred. One worker
     owns deadlines even when the app pauses polling. Queue loss fails closed.
     """
@@ -41,7 +41,7 @@ class LiveXPSession(ObservationSession[XPReading, XPStatus]):
     def status(self) -> XPStatus:
         with self._state_lock:
             status, error = self._status, self._error
-        return replace(status, status="invalid", reading=None, reason=str(error)) if error else status
+        return replace(status, status="invalid", reading=None, pending_review=None, reason=str(error)) if error else status
 
     @property
     def health(self) -> XPCaptureHealth:

@@ -1,4 +1,4 @@
-"""Fetch once on request, then observe experimental solo XP through the API."""
+"""Fetch once on request, then observe experimental XP through the API."""
 import argparse
 from pathlib import Path
 
@@ -25,7 +25,7 @@ def main() -> None:
         print("CAPTURE READY. Waiting for XP activity. Ctrl+C stops.")
         try:
             for reading in session.events():
-                delta = "baseline" if reading.delta_xp is None else f"{reading.delta_xp:+,}"
+                delta = "provisional" if reading.provisional else "baseline" if reading.delta_xp is None else f"{reading.delta_xp:+,}"
                 print(f"Lv {reading.level} | {reading.current_xp:,}/{reading.required_xp:,} "
                       f"({reading.percentage:.3f}%) | change {delta} | net {reading.net_xp:+,}")
         except KeyboardInterrupt:

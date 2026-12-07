@@ -1,6 +1,6 @@
-"""Experimental solo XP telemetry from explicit maintainer-calibrated profiles.
+"""Experimental XP telemetry from explicit maintainer-calibrated profiles.
 
-Party/group play is unsupported. No automatic identity or character switching.
+Level-up previews are verified against subsequent numeric observations.
 """
 from ..profiles import XPProfileLayout
 from .models import SOLO_WARNING, XPCaptureHealth, XPReading, XPStatus, XPTrackingError

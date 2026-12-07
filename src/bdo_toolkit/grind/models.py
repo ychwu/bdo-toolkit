@@ -36,7 +36,7 @@ class GrindStatus:
 
     def invalidated(self, reason: str) -> "GrindStatus":
         return GrindStatus("invalid",
-            replace(self.xp, status="invalid", reading=None, reason=reason) if self.xp else None,
+            replace(self.xp, status="invalid", reading=None, pending_review=None, reason=reason) if self.xp else None,
             replace(self.agris, status="invalid", balance=None, reason=reason) if self.agris else None,
             reason)
 
