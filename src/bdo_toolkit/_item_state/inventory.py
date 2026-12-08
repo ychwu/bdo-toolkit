@@ -154,7 +154,7 @@ def _discover_inventory_tail_layout(
     # The base length bounds the prefix to bytes outside the previous record's
     # item-relative payload, avoiding a shifted copy of an existing tail slot.
     prefix_start = max(
-        -4,
+        -_INVENTORY_TRAILING_DISCOVERY_BYTES,
         max(
             int(spec.single_record_message_length or 0) - stride - spec.item_offset
             for _, _, spec, _ in frame_groups
@@ -192,7 +192,10 @@ def _discover_inventory_tail_layout(
         # Either field may precede the item. Read prefix candidates from
         # this row, including the first row, never from the next row.
         for container_relative in (*range(prefix_start, 0), *range(window_start, stride)):
-            if abs(container_relative % stride - slot_tail_position) > 4:
+            # Two prefix fields already lie inside the same geometry-bounded
+            # record prefix. Keep the proximity check for tail candidates.
+            both_in_prefix = slot_relative < 0 and container_relative < 0
+            if not both_in_prefix and abs(container_relative % stride - slot_tail_position) > 4:
                 continue
             if container_relative == slot_relative:
                 continue

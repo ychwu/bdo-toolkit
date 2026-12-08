@@ -361,6 +361,38 @@ def test_inventory_prefix_slots_restore_containers_and_currency_balances(stride)
     assert summary.currency("Silver").inventory_slot == 2
 
 
+def test_family_dispatch_with_separated_prefix_fields():
+    stride = 227
+    groups = [
+        _synthetic_inventory_tail_group(
+            sequence=100 + index,
+            stride=stride,
+            slot_relative=-6,
+            container_relative=-1,
+            container_code=code,
+            count=count,
+            item_id_start=item,
+            trailing_trim=6,
+        )
+        for index, (code, count, item) in enumerate(
+            [(0, 35, 7000), (0x10, 10, 6), (0x0C, 14, 8000),
+             (0x18, 2, 1), (0x0B, 52, 9000)]
+        )
+    ]
+    assert inventory_module._discover_inventory_tail_layout(groups) == (-6, -1)
+    summary = inventory_module._assemble_inventory(
+        (groups[0][2],),
+        tuple(frame for frame, _, _, _ in groups),
+        tuple(event for _, records, _, _ in groups for event in records),
+        generations_observed=1,
+    ).summary
+    assert summary.serialized_records == 113
+    assert summary.unclassified_records == 0
+    dispatch = summary.container(0x0C)
+    assert dispatch.name == "Family Dispatch"
+    assert sorted(item.inventory_slot for item in dispatch.items) == list(range(2, 16))
+
+
 @pytest.mark.parametrize("failure", ["ambiguous", "duplicate", "unknown"])
 def test_inventory_prefix_slot_layout_rejects_unproven_metadata(failure):
     groups = [

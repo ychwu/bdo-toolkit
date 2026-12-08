@@ -435,6 +435,11 @@ class _CharacterStateAccumulator:
                 "wrappers; the empty current state is preserved, but no record-level "
                 "container metadata was available."
             )
+        elif inventory.unclassified_records and inventory.unclassified_records == inventory.serialized_records:
+            warnings.append(
+                "Inventory records were decoded, but no inventory containers "
+                "could be classified. Bag contents and wallet balances are unavailable."
+            )
         if worker_sweep_used:
             warnings.append(
                 "Storage hydration recovered from consecutive storage frames in TCP "
