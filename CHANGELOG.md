@@ -6,6 +6,18 @@ All notable released changes to `bdo-toolkit` are documented here.
 
 No unreleased changes yet.
 
+## 1.2.1 - 2026-12-09
+
+This patch restores inventory classification on character load.
+
+### Fixed
+
+- Restore inventory classification for Family Dispatch and layouts with
+  separated slot and container fields. Family Dispatch is recognized with a
+  provisional label, and affected layouts can recover bag contents and wallet
+  balances. Warn when decoded inventory records cannot be classified into any
+  container, leaving bag contents and wallet balances unavailable.
+
 ## 1.2.0 - 2026-12-07
 
 This release adds gathering receipts and improves XP tracking through level-ups.
