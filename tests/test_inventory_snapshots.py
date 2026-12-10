@@ -187,7 +187,6 @@ def test_contextless_storage_spec_never_authenticates_destination_bytes():
             mode,
             storage_id,
         )
-        assert {event.storage_operation for event in decoded} == {"unknown"}
         assert {event.storage_id for event in decoded} == {None}
         assert {event.source_context_candidate for event in decoded} == {None}
 

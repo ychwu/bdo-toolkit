@@ -5,12 +5,34 @@ import pytest
 from bdo_toolkit import EventFilter, storage_location
 from bdo_toolkit._engine import toolkit_event_from_record
 from bdo_toolkit._protocol import FlowKey, LootEvent, PacketContext
+from bdo_toolkit.events import BDOEvent
+
+
+_OPERATION_EVENT_TYPES = {
+    "live": "storage_delta",
+    "snapshot": "storage_snapshot",
+    "unknown": "storage_record",
+}
+
+
+def _storage_event(
+    *,
+    context: bytes,
+    operation: str = "unknown",
+    storage_id: int | None = None,
+) -> BDOEvent:
+    # The decoder emits every storage row as a neutral storage_record. The
+    # origin and hydration trackers promote it afterwards by replacing
+    # event_type, which is what this helper reproduces.
+    event = toolkit_event_from_record(
+        _storage_record(context=context, storage_id=storage_id)
+    )
+    return replace(event, event_type=_OPERATION_EVENT_TYPES[operation])
 
 
 def _storage_record(
     *,
     context: bytes,
-    operation: str | None,
     storage_id: int | None = None,
 ) -> LootEvent:
     if storage_id is None:
@@ -37,7 +59,6 @@ def _storage_record(
         record_index=1,
         record_count=1,
         storage_id=storage_id,
-        storage_operation=operation,
     )
 
 
@@ -58,9 +79,7 @@ def test_storage_location_metadata_preserves_mapping_confidence():
 
 
 def test_live_storage_delta_exposes_canonical_destination_fields():
-    event = toolkit_event_from_record(
-        _storage_record(context=bytes.fromhex("20000000"), operation="live")
-    )
+    event = _storage_event(context=bytes.fromhex("20000000"), operation="live")
 
     assert event.event_type == "storage_delta"
     assert event.source is None
@@ -81,11 +100,9 @@ def test_valencia_and_shakatu_names_preserve_numeric_destinations(
     location = storage_location(storage_id)
     assert location.name == name
     assert location.confidence == "inferred"
-    event = toolkit_event_from_record(
-        _storage_record(
-            context=storage_id.to_bytes(4, "little"),
-            operation=operation,
-        )
+    event = _storage_event(
+        context=storage_id.to_bytes(4, "little"),
+        operation=operation,
     )
 
     assert event.storage_id == storage_id
@@ -101,12 +118,10 @@ def test_valencia_and_shakatu_names_preserve_numeric_destinations(
 
 
 def test_angavu_storage_delta_uses_registered_town_name():
-    event = toolkit_event_from_record(
-        _storage_record(
-            context=bytes.fromhex("c5060000"),
-            operation="live",
-            storage_id=0x06C5,
-        )
+    event = _storage_event(
+        context=bytes.fromhex("c5060000"),
+        operation="live",
+        storage_id=0x06C5,
     )
 
     assert event.event_type == "storage_delta"
@@ -120,9 +135,7 @@ def test_angavu_storage_delta_uses_registered_town_name():
 
 
 def test_initial_load_snapshot_is_not_a_deposit_event():
-    event = toolkit_event_from_record(
-        _storage_record(context=bytes.fromhex("58000000"), operation="snapshot")
-    )
+    event = _storage_event(context=bytes.fromhex("58000000"), operation="snapshot")
 
     assert event.event_type == "storage_snapshot"
     assert event.source is None
@@ -135,9 +148,7 @@ def test_initial_load_snapshot_is_not_a_deposit_event():
 
 
 def test_unknown_storage_key_remains_visible_without_inventing_a_name():
-    event = toolkit_event_from_record(
-        _storage_record(context=bytes.fromhex("efbeadde"), operation="live")
-    )
+    event = _storage_event(context=bytes.fromhex("efbeadde"), operation="live")
 
     assert event.storage_id == 0xDEADBEEF
     assert event.storage_name is None
@@ -149,9 +160,7 @@ def test_unknown_storage_key_remains_visible_without_inventing_a_name():
 
 
 def test_unrecognized_current_wrapper_operation_fails_closed():
-    event = toolkit_event_from_record(
-        _storage_record(context=bytes.fromhex("20000000"), operation="unknown")
-    )
+    event = _storage_event(context=bytes.fromhex("20000000"), operation="unknown")
 
     assert event.event_type == "storage_record"
     assert event.source is None
@@ -161,15 +170,9 @@ def test_unrecognized_current_wrapper_operation_fails_closed():
 
 
 def test_event_filter_presets_separate_activity_snapshot_and_all_events():
-    storage_delta = toolkit_event_from_record(
-        _storage_record(context=bytes.fromhex("20000000"), operation="live")
-    )
-    storage_snapshot = toolkit_event_from_record(
-        _storage_record(context=bytes.fromhex("58000000"), operation="snapshot")
-    )
-    storage_record = toolkit_event_from_record(
-        _storage_record(context=bytes.fromhex("20000000"), operation="unknown")
-    )
+    storage_delta = _storage_event(context=bytes.fromhex("20000000"), operation="live")
+    storage_snapshot = _storage_event(context=bytes.fromhex("58000000"), operation="snapshot")
+    storage_record = _storage_event(context=bytes.fromhex("20000000"), operation="unknown")
     item_received = replace(storage_delta, event_type="item_received")
     inventory_snapshot = replace(storage_delta, event_type="inventory_snapshot")
     loot_preview = replace(storage_delta, event_type="loot_preview")
@@ -211,12 +214,9 @@ def test_event_filter_presets_separate_activity_snapshot_and_all_events():
 
 
 def test_zero_storage_context_is_not_promoted_to_a_location_key():
-    event = toolkit_event_from_record(
-        _storage_record(
-            context=b"\x00" * 4,
-            operation=None,
-            storage_id=0,
-        )
+    event = _storage_event(
+        context=b"\x00" * 4,
+        storage_id=0,
     )
 
     assert event.event_type == "storage_record"
@@ -226,9 +226,7 @@ def test_zero_storage_context_is_not_promoted_to_a_location_key():
 
 
 def test_storage_id_filter_composes_with_other_fields_using_and_semantics():
-    event = toolkit_event_from_record(
-        _storage_record(context=bytes.fromhex("20000000"), operation="live")
-    )
+    event = _storage_event(context=bytes.fromhex("20000000"), operation="live")
 
     event_filter = EventFilter.from_values(
         event_types={"storage_delta"},

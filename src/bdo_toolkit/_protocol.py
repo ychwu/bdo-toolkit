@@ -326,7 +326,6 @@ class LootEvent:
     # calibration-selected four-byte destination field when a producer leaves
     # the redundant normalized value unset.
     storage_id: Optional[int] = None
-    storage_operation: Optional[str] = None
 
 
 type EventCallback = Callable[[LootEvent, bytes], None]

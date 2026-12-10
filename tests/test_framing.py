@@ -87,7 +87,6 @@ def test_runtime_derives_changed_batch_stride_from_records(saved_stride):
         (4003, 21, 2, 2),
     ]
     assert {event.storage_id for event in decoded} == {0x20}
-    assert {event.storage_operation for event in decoded} == {"unknown"}
 
 
 @pytest.mark.parametrize(
@@ -215,7 +214,6 @@ def test_declared_count_decodes_arehaza_records_without_marker():
     assert decoded[0].record_index == 1
     assert decoded[-1].record_index == decoded[-1].record_count == 25
     assert {event.storage_id for event in decoded} == {0x02B5}
-    assert {event.storage_operation for event in decoded} == {"unknown"}
 
 
 def _august7_storage_wrapper(
@@ -257,7 +255,6 @@ def test_august_storage_layout_decodes_dynamic_count_and_destination():
     assert [event.record_index for event in decoded] == [1, 2]
     assert {event.record_count for event in decoded} == {2}
     assert {event.storage_id for event in decoded} == {0x0020}
-    assert {event.storage_operation for event in decoded} == {"unknown"}
 
 
 @pytest.mark.parametrize("opcode", [0x1111, 0x2222])
