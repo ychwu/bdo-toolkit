@@ -112,6 +112,26 @@ def test_auto_calibration_full_corpus_work_is_linear() -> None:
     assert large.yielded <= 5 * small.yielded
 
 
+def test_storage_geometry_search_is_bounded_deep_inside_a_large_frame() -> None:
+    """A candidate far into a multi-kilobyte frame must not stall assessment."""
+
+    import time
+
+    from bdo_toolkit._calibration import _records
+
+    message = bytearray(16208)
+    for offset in range(5, 16100, 2):
+        # Every position offers a different small count and none is valid.
+        message[offset : offset + 2] = (1 + offset % 376).to_bytes(2, "little")
+    frame = _frame(message, index=1)
+
+    started = time.perf_counter()
+    assert not _records._has_dynamic_storage_record_geometry(frame, 16100)
+    # Milliseconds when bounded; the count-offset by prefix-length product
+    # took about a minute. The wide margin keeps this stable on slow runners.
+    assert time.perf_counter() - started < 5.0
+
+
 def test_equal_frame_objects_use_identity_for_context_boundary() -> None:
     reference = _reference_frame(index=0)
     first_record = _record_frame(index=1, storage_context=False)

@@ -221,7 +221,7 @@ def detect_transfer_family(
     - ``None`` — no feature fires, or the two intrinsic features contradict.
 
     Two INTRINSIC features (both in-frame, both validated across two opcode
-    generations; see docs/PACKET_PROTOCOL_WIKI.md) decide direction and take
+    generations) decide direction and take
     priority: the high-entropy context label => into_inventory, the
     storage-delta context => into_storage. If both fire the frame is refused
     (``None``), never guessed. The WINDOWED reference frame is only a fallback
