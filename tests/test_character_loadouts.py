@@ -6,6 +6,7 @@ import pytest
 
 from bdo_toolkit._item_state import characters as wire
 from bdo_toolkit._item_state.assembly import _CharacterStateAccumulator
+from bdo_toolkit._item_state.character_profile import NOVEMBER
 from bdo_toolkit._protocol import BDOFrame, FlowKey, PacketContext
 from bdo_toolkit.item_state import ItemStateCaptureLimits, ItemStateCaptureLimitError
 from test_character_state import _inventory_snapshot_spec, _state_inventory_anchor
@@ -44,6 +45,7 @@ def acc(**kwargs):
     spec = replace(
         _inventory_snapshot_spec(), opcode=0x14BE, repeat_stride=224, item_offset=29
     )
+    kwargs.setdefault("character_profile", NOVEMBER)
     obj = _CharacterStateAccumulator(
         profile_source="test", specs=(spec,), include_characters=True, **kwargs
     )
@@ -221,6 +223,20 @@ def test_unsupported_profile_returns_character_warning_only_when_requested():
     assert enabled.schema_version == 6
     assert enabled.characters.members == () and enabled.characters.warnings
     assert enabled.to_dict()["storages"] == default.to_dict()["storages"]
+
+
+def test_no_packaged_layout_is_substituted_for_a_matching_inventory_decoder():
+    # The inventory geometry that once selected a built-in character layout.
+    spec = replace(
+        _inventory_snapshot_spec(), opcode=0x14BE, repeat_stride=224, item_offset=29
+    )
+    snapshot = _CharacterStateAccumulator(
+        profile_source="test", specs=(spec,), include_characters=True
+    ).snapshot()
+    assert snapshot.characters.members == ()
+    assert snapshot.characters.warnings == (
+        "No character layout is available for this profile.",
+    )
 
 
 def test_broken_remote_section_preserves_independently_identified_active_character():
