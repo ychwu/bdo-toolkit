@@ -478,8 +478,9 @@ def test_reset_profile_writes_empty_active_profile(tmp_path):
     assert data["calibration_item_id"] == 15156
     assert all(not entries for entries in data["specs"].values())
 
-    profile = event_specs_from_profile(load_opcode_profile(profile_path))
-    assert profile.active
+    loaded = load_opcode_profile(profile_path)
+    assert loaded.active
+    profile = event_specs_from_profile(loaded)
     assert profile.specs == ()
 
 

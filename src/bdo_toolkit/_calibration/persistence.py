@@ -13,6 +13,7 @@ from .._profile_io import (
 )
 from .._specs import _validate_loot_profile_entries
 from ..profiles import (
+    _parse_opcode,
     OPCODE_PROFILE_SCHEMA_VERSION,
     ProfileError,
     _validate_profile_entry,
@@ -310,17 +311,7 @@ def _profile_dedupe_keys(data: dict[str, Any]) -> set[tuple[object, ...]]:
 
 
 def _profile_opcode(value: object, event: str) -> int:
-    if isinstance(value, bool):
+    opcode = _parse_opcode(value)
+    if opcode is None:
         raise ProfileError(f"invalid opcode for {event}: {value!r}")
-    if isinstance(value, int):
-        opcode = value
-    elif isinstance(value, str):
-        try:
-            opcode = int(value, 16 if value.lower().startswith("0x") else 10)
-        except ValueError as exc:
-            raise ProfileError(f"invalid opcode for {event}: {value!r}") from exc
-    else:
-        raise ProfileError(f"invalid opcode for {event}: {value!r}")
-    if not 0 <= opcode <= 0xFFFF:
-        raise ProfileError(f"opcode for {event} must be a uint16")
     return opcode

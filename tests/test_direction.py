@@ -366,8 +366,9 @@ def test_auto_calibration_combined_legs_builds_full_profile(tmp_path):
     update_profile(result, profile_path)  # auto replaces each discovered family
     from bdo_toolkit._specs import event_specs_from_profile
 
-    profile = event_specs_from_profile(load_opcode_profile(profile_path))
-    assert profile.active
+    loaded = load_opcode_profile(profile_path)
+    assert loaded.active
+    profile = event_specs_from_profile(loaded)
     labels = {spec.label for spec in profile.specs}
     # STORAGE_ITEM_DELTA is emitted as an INVENTORY_TO_STORAGE decode spec.
     assert "INVENTORY_TRANSFER" in labels
