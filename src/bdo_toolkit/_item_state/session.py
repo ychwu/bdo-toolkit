@@ -29,7 +29,7 @@ from ..filters import EventFilter
 from ..profiles import OpcodeProfile, ProfileError
 
 from .assembly import _CharacterStateAccumulator
-from .models import CharacterStateSnapshot, ItemStateCaptureLimits
+from .models import ItemStateSnapshot, ItemStateCaptureLimits
 
 
 _CHARACTER_LOAD_STARTUP_TIMEOUT_SECONDS = DEFAULT_STARTUP_TIMEOUT_SECONDS
@@ -96,7 +96,7 @@ def _resolve_character_profile(
         return None, f"Character layout profile unavailable: {exc}"
 
 
-def analyze_character_load_pcap(
+def analyze_item_state_pcap(
     path: str | Path,
     *,
     opcode_profile: str | Path | OpcodeProfile,
@@ -104,7 +104,7 @@ def analyze_character_load_pcap(
     capture_limits: Optional[ItemStateCaptureLimits] = None,
     include_characters: bool = True,
     character_profile: str | Path | CharacterLayoutProfile | None = None,
-) -> CharacterStateSnapshot:
+) -> ItemStateSnapshot:
     """Replay a capture and summarize framed inventory/storage hydration."""
     options = PacketCaptureOptions(ports=ports)
     authority = _active_profile_authority(opcode_profile)
@@ -204,7 +204,7 @@ class CharacterLoadSession:
         self._engine: Optional[PacketEngine] = None
         self._capture: Optional[LivePacketCapture] = None
         self._capture_writer: Any = None
-        self._result: Optional[CharacterStateSnapshot] = None
+        self._result: Optional[ItemStateSnapshot] = None
         self._error: Optional[BaseException] = None
 
     @property
@@ -346,7 +346,7 @@ class CharacterLoadSession:
             self._engine = None
             raise
 
-    def stop(self) -> CharacterStateSnapshot:
+    def stop(self) -> ItemStateSnapshot:
         """Stop capture, finish reassembly, and return the queryable summary."""
         if self._result is not None:
             if self._error is not None:
@@ -397,7 +397,7 @@ class CharacterLoadSession:
                 capture_writer.close()
             except BaseException as exc:
                 self._record_error(exc)
-        result: Optional[CharacterStateSnapshot] = None
+        result: Optional[ItemStateSnapshot] = None
         try:
             result = accumulator.snapshot(decoder_health=collector.decoder_health)
         except BaseException as exc:

@@ -601,7 +601,7 @@ class ItemStateDiagnostics:
 
 
 @dataclass(frozen=True)
-class CharacterStateSnapshot:
+class ItemStateSnapshot:
     """Query model assembled from observed character-load hydration records."""
 
     inventory: InventorySnapshotSummary

@@ -30,7 +30,7 @@ from . import characters
 from .character_models import CharacterRoster
 from .inventory import _assemble_inventory, _latest_inventory_generation
 from .models import (
-    CharacterStateSnapshot,
+    ItemStateSnapshot,
     ItemStateCaptureLimitError,
     ItemStateCaptureLimits,
     ItemStateCoverage,
@@ -232,7 +232,7 @@ class _CharacterStateAccumulator:
         self,
         *,
         decoder_health: Optional[DecoderHealth] = None,
-    ) -> CharacterStateSnapshot:
+    ) -> ItemStateSnapshot:
         with self._lock:
             if self._limit_error is not None:
                 raise self._limit_error
@@ -585,7 +585,7 @@ class _CharacterStateAccumulator:
                         or "No character layout is available for this profile.",
                     )
                 )
-        return CharacterStateSnapshot(
+        return ItemStateSnapshot(
             characters=roster,
             inventory=inventory,
             storages=StorageContents(storages),

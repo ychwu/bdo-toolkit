@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from .._protocol import STORAGE_LOCATIONS
 
-from .models import CharacterStateSnapshot
+from .models import ItemStateSnapshot
 
 
-def format_character_state(
-    snapshot: CharacterStateSnapshot,
+def format_item_state(
+    snapshot: ItemStateSnapshot,
     *,
     show_items: bool = False,
 ) -> str:

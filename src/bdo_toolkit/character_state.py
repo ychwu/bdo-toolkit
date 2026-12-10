@@ -1,36 +1,30 @@
-"""Experimental character-load snapshot APIs.
+"""Earlier names for :mod:`bdo_toolkit.item_state`.
 
-Implementation is organized by responsibility in the private ``_item_state``
-package. This module preserves the established public imports and object names;
-``bdo_toolkit.item_state`` provides the equivalent item-domain naming.
+Every name here is the same object as its ``item_state`` counterpart, kept so
+existing imports and pickles keep working. New code should import from
+``bdo_toolkit.item_state``.
 """
 
-# Public class annotations still resolve through this established module path.
-from typing import Optional
-
-from ._item_state.character_models import CharacterRoster
-from .diagnostics import DecoderHealth
-from ._item_state.formatting import format_character_state
-from ._item_state.models import (
-    CharacterStateSnapshot,
+from .item_state import (
+    CharacterLoadSession,
     InventoryContainerSummary,
+    InventoryHydrationDiagnostics,
     InventorySnapshotSummary,
     ItemStateCaptureLimitError,
     ItemStateCaptureLimits,
     ItemStateCoverage,
     ItemStateDiagnostics,
     ItemStateProvenance,
-    InventoryHydrationDiagnostics,
+    ItemStateSnapshot as CharacterStateSnapshot,
     SnapshotItem,
+    StorageContents,
     StorageDestinationDiagnostics,
     StorageHydrationDiagnostics,
-    StorageContents,
     StorageSnapshotSummary,
+    analyze_item_state_pcap as analyze_character_load_pcap,
+    format_item_state as format_character_state,
 )
-from ._item_state.session import (
-    CharacterLoadSession,
-    analyze_character_load_pcap,
-)
+
 __all__ = [
     "CharacterLoadSession",
     "CharacterStateSnapshot",
@@ -50,8 +44,3 @@ __all__ = [
     "analyze_character_load_pcap",
     "format_character_state",
 ]
-
-# Preserve public object locations for introspection and existing pickles.
-for _name in __all__:
-    globals()[_name].__module__ = __name__
-del _name

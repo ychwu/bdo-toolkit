@@ -241,20 +241,28 @@ def test_storage_only_provenance_discloses_missing_generation_boundary():
     assert "Heidel: 1 occupied item stacks detected" in output
 
 
-def test_item_state_facade_exposes_canonical_aliases():
-    assert ItemStateSnapshot is CharacterStateSnapshot
-    assert analyze_item_state_pcap is analyze_character_load_pcap
-    assert format_item_state is format_character_state
+def test_character_state_names_are_the_item_state_objects():
+    assert CharacterStateSnapshot is ItemStateSnapshot
+    assert analyze_character_load_pcap is analyze_item_state_pcap
+    assert format_character_state is format_item_state
     assert issubclass(ItemStateCaptureLimitError, RuntimeError)
+    for name in character_state.__all__:
+        assert getattr(character_state, name).__module__ == "bdo_toolkit.item_state"
 
 
-def test_item_state_public_objects_keep_import_and_pickle_locations():
+def test_item_state_public_objects_pickle_and_resolve_through_item_state():
     for name in character_state.__all__:
         public_object = getattr(character_state, name)
-        assert public_object.__module__ == "bdo_toolkit.character_state"
         assert pickle.loads(pickle.dumps(public_object)) is public_object
-        # Postponed annotations on moved public classes must still resolve
-        # through their preserved module identity.
+        # Postponed annotations must resolve through the module the objects
+        # report as their home.
         get_type_hints(public_object)
+    # Pickles written before the objects moved name the earlier module.
+    assert pickle.loads(
+        b"cbdo_toolkit.character_state\nCharacterStateSnapshot\n."
+    ) is ItemStateSnapshot
+    assert pickle.loads(
+        b"cbdo_toolkit.character_state\nanalyze_character_load_pcap\n."
+    ) is analyze_item_state_pcap
     item = _item(7003, 5, "synthetic-instance")
     assert pickle.loads(pickle.dumps(item)) == item
