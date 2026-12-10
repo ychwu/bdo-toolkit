@@ -708,35 +708,39 @@ def _has_dynamic_storage_record_geometry(
     frame: BDOFrame,
     item_offset: int,
 ) -> bool:
-    """Whether some prefix count proves every full storage item record."""
+    """Whether some prefix count proves every full storage item record.
 
-    if item_offset + 43 > frame.length:
+    A count at ``count_offset`` and a prefix ending at or before the item must
+    divide the rest of the frame into equal records that each hold a full item
+    record. Work is bounded: a count is tried once, from its earliest offset
+    (which allows every prefix a later occurrence would), only counts small
+    enough to leave 43 bytes per record are considered, and only prefixes that
+    divide evenly are visited.
+    """
+
+    length = frame.length
+    if item_offset + 43 > length:
         return False
-    geometries: set[tuple[int, int]] = set()
+    message = frame.message
+    largest_count = (length - 5) // 43
+    tried: set[int] = set()
     for count_offset in range(5, max(5, item_offset - 1)):
-        count = int.from_bytes(
-            frame.message[count_offset : count_offset + 2],
-            "little",
-        )
-        if count <= 0:
+        count = int.from_bytes(message[count_offset : count_offset + 2], "little")
+        if count <= 0 or count > largest_count or count in tried:
             continue
-        for prefix_length in range(max(5, count_offset + 2), item_offset + 1):
-            record_bytes = frame.length - prefix_length
-            if record_bytes <= 0 or record_bytes % count:
-                continue
-            stride = record_bytes // count
-            relative_item_offset = item_offset - prefix_length
-            if relative_item_offset < 0 or relative_item_offset + 43 > stride:
+        tried.add(count)
+        first_prefix = max(5, count_offset + 2)
+        first_prefix += (length - first_prefix) % count
+        for prefix_length in range(first_prefix, item_offset + 1, count):
+            stride = (length - prefix_length) // count
+            if item_offset - prefix_length + 43 > stride:
                 continue
             if all(
-                _looks_like_full_item_record(
-                    frame,
-                    item_offset + index * stride,
-                )
+                _looks_like_full_item_record(frame, item_offset + index * stride)
                 for index in range(count)
             ):
-                geometries.add((count, stride))
-    return bool(geometries)
+                return True
+    return False
 
 
 def _discover_storage_record_count_offset(
