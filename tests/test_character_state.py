@@ -2297,7 +2297,7 @@ def character_load_live_fakes(monkeypatch):
             if self.started_callback is not None:
                 self.started_callback()
 
-        def stop(self):
+        def stop(self, join: bool = True):
             self.stop_calls += 1
             self.running = False
 
@@ -2685,7 +2685,7 @@ def test_live_character_load_times_out_and_cleans_every_startup_resource(
             # Model an alive backend that never invokes started_callback.
             self.running = True
 
-        def stop(self):
+        def stop(self, join: bool = True):
             self.stop_calls += 1
             self.running = False
 

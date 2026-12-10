@@ -24,7 +24,8 @@ from bdo_toolkit import EventFilter, replay_pcap
 from bdo_toolkit._deposit_origin import DecrementSpec, DepositOriginTracker
 from bdo_toolkit._engine import PacketEngine, toolkit_event_from_record
 from bdo_toolkit._protocol import BDOFrame, EventSpec, FlowKey, PacketContext
-from bdo_toolkit.capture import _EventCollector, _decrement_specs
+from bdo_toolkit._profile_runtime import validate_runtime_profile
+from bdo_toolkit.capture import _EventCollector
 from bdo_toolkit.events import BDOEvent, Flow
 from bdo_toolkit.origin_learning import discover_companion_observation
 from bdo_toolkit.profiles import OpcodeProfile, ProfileError
@@ -1361,7 +1362,7 @@ def test_malformed_declared_decrement_geometry_is_not_downgraded():
         ProfileError,
         match=r"SOURCE_STACK_DECREMENT\[1\].*source instance offset",
     ):
-        _decrement_specs(profile)
+        validate_runtime_profile(profile)
 
 
 def test_no_evidence_yields_unknown():
