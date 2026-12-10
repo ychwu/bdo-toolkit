@@ -203,9 +203,6 @@ def _consumer_server_ports(engine: SegmentConsumer) -> Optional[frozenset[int]]:
     """Read the validated port set exposed by each built-in consumer."""
     ports = getattr(engine, "server_ports", None)
     if ports is None:
-        # Solare's internal collector predates the shared ``server_ports`` name.
-        ports = getattr(engine, "ports", None)
-    if ports is None:
         return None
     return frozenset(ports)
 
