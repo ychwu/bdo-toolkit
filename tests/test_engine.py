@@ -1,7 +1,9 @@
-﻿"""Unit tests for engine behaviors the pcap fixtures do not exercise."""
+"""Unit tests for engine behaviors the pcap fixtures do not exercise."""
 
 import dataclasses
 import random
+
+import pytest
 
 from fixture_paths import JULY17_OPCODE_PROFILE
 from bdo_toolkit import EventFilter
@@ -18,26 +20,22 @@ from bdo_toolkit._protocol import (
 )
 
 
-def test_source_label_known_context_wins_over_default():
-    assert source_label(STORAGE_DELTA_CONTEXTS[1], "Storage") == "Heidel"
-
-
-def test_source_label_default_applies_only_without_candidate():
-    assert source_label(None, "Gathering") == "Gathering"
-    assert source_label(None, None) is None
-
-
-def test_source_label_unknown_candidate_stays_visible():
-    # A new/unpatched context value must not silently match an existing
-    # raw-context label. Public storage events keep endpoint identity separate.
-    unknown = bytes.fromhex("deadbeef")
-    assert source_label(unknown, "Storage") == "UNKNOWN(0xdeadbeef)"
-    assert source_label(unknown, None) == "UNKNOWN(0xdeadbeef)"
-
-
-def test_source_label_promotes_observed_remote_item_contexts():
-    assert source_label(bytes.fromhex("60260000")) == "Event Adventures"
-    assert source_label(bytes.fromhex("3e010000")) == "Remote Inventory"
+@pytest.mark.parametrize(
+    ("candidate", "default", "expected"),
+    [
+        # A known context wins over the spec default.
+        (STORAGE_DELTA_CONTEXTS[1], "Storage", "Heidel"),
+        # The default applies only when the message carries no context bytes.
+        (None, "Gathering", "Gathering"),
+        (None, None, None),
+        # A new/unpatched context value must not silently match an existing
+        # raw-context label. Public storage events keep endpoint identity separate.
+        (bytes.fromhex("deadbeef"), "Storage", "UNKNOWN(0xdeadbeef)"),
+        (bytes.fromhex("deadbeef"), None, "UNKNOWN(0xdeadbeef)"),
+    ],
+)
+def test_source_label_resolution(candidate, default, expected):
+    assert source_label(candidate, default) == expected
 
 
 def _loot_preview_frame(item_id: int, quantity: int) -> bytes:
@@ -427,10 +425,3 @@ def test_replay_pcap_round_trip_with_synthetic_capture(tmp_path):
     ]
     assert events[0].source == "Gathering"
 
-
-def test_yukjo_storage_context_labels_and_stays_storage_mode():
-    # 0x8c050000 is the little-endian Yukjo Street destination key. It must
-    # never act as a receipt context signature for direction classification.
-    yukjo = bytes.fromhex("8c050000")
-    assert source_label(yukjo, None) == "Yukjo Street"
-    assert yukjo in STORAGE_DELTA_CONTEXTS

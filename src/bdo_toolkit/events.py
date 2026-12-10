@@ -1,4 +1,4 @@
-﻿"""Stable event objects emitted by the toolkit.
+"""Stable event objects emitted by the toolkit.
 
 The packet protocol is still moving, so these models intentionally keep an
 ``extra`` mapping for newly discovered fields that should not require a schema

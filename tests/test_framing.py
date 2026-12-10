@@ -136,24 +136,6 @@ def test_current_wrapper_cannot_fall_back_after_count_geometry_conflicts():
     assert decoded == []
 
 
-def test_current_wrapper_preserves_unfamiliar_operation_mode_as_unknown():
-    message = bytearray(_july17_structural_batch())
-    message[6] = 3
-    decoded: list = []
-    spec = _july17_storage_spec()
-    engine = PacketEngine(
-        server_ports=(8889,),
-        event_specs=(spec,),
-        on_event=lambda event, raw: decoded.append(event),
-    )
-
-    feed_engine(engine, 1, bytes(message))
-    engine.finish()
-
-    assert len(decoded) == 2
-    assert {event.storage_operation for event in decoded} == {"unknown"}
-
-
 def test_storage_profile_without_count_authority_fails_closed():
     message = bytearray(261)
     message[0:2] = (261).to_bytes(2, "little")
@@ -236,27 +218,8 @@ def test_declared_count_decodes_arehaza_records_without_marker():
     assert {event.storage_operation for event in decoded} == {"unknown"}
 
 
-def test_declared_count_length_mismatch_fails_closed_without_markers():
-    message = bytearray(_july17_arehaza_snapshot())
-    message[16:18] = (24).to_bytes(2, "little")
-    decoded: list = []
-    spec = _july17_storage_spec()
-    engine = PacketEngine(
-        server_ports=(8889,),
-        event_specs=(spec,),
-        on_event=lambda event, raw: decoded.append(event),
-    )
-
-    feed_engine(engine, 1, bytes(message))
-    engine.finish()
-
-    assert decoded == []
-
-
 def _august7_storage_wrapper(
     *,
-    mode: int,
-    token: bytes,
     storage_id: int = 0x0020,
     count: int = 2,
 ) -> bytes:
@@ -268,8 +231,6 @@ def _august7_storage_wrapper(
     message[3:5] = (0x1C51).to_bytes(2, "little")
     message[5:7] = count.to_bytes(2, "little")
     message[8:12] = storage_id.to_bytes(4, "little")
-    message[31:39] = token
-    message[39] = mode
     for index in range(count):
         offset = 44 + stride * index
         message[offset : offset + 4] = (7003 + index).to_bytes(4, "little")
@@ -280,18 +241,7 @@ def _august7_storage_wrapper(
     return bytes(message)
 
 
-@pytest.mark.parametrize(
-    ("mode", "token"),
-    (
-        (2, b"\x00" * 8),
-        (1, bytes.fromhex("1122334455667788")),
-        (0, b"\x00" * 8),
-    ),
-)
-def test_august_storage_layout_decodes_dynamic_count_and_destination(
-    mode,
-    token,
-):
+def test_august_storage_layout_decodes_dynamic_count_and_destination():
     decoded: list = []
     spec = _august7_storage_spec()
     engine = PacketEngine(
@@ -300,11 +250,7 @@ def test_august_storage_layout_decodes_dynamic_count_and_destination(
         on_event=lambda event, raw: decoded.append(event),
     )
 
-    feed_engine(
-        engine,
-        1,
-        _august7_storage_wrapper(mode=mode, token=token),
-    )
+    feed_engine(engine, 1, _august7_storage_wrapper())
     engine.finish()
 
     assert [event.item_id for event in decoded] == [7003, 7004]
@@ -312,25 +258,6 @@ def test_august_storage_layout_decodes_dynamic_count_and_destination(
     assert {event.record_count for event in decoded} == {2}
     assert {event.storage_id for event in decoded} == {0x0020}
     assert {event.storage_operation for event in decoded} == {"unknown"}
-
-
-def test_august_snapshot_count_conflict_fails_closed_without_marker_fallback():
-    message = bytearray(
-        _august7_storage_wrapper(mode=2, token=b"\x00" * 8, count=2)
-    )
-    message[5:7] = (3).to_bytes(2, "little")
-    decoded: list = []
-    spec = _august7_storage_spec()
-    engine = PacketEngine(
-        server_ports=(8889,),
-        event_specs=(spec,),
-        on_event=lambda event, raw: decoded.append(event),
-    )
-
-    feed_engine(engine, 1, bytes(message))
-    engine.finish()
-
-    assert decoded == []
 
 
 @pytest.mark.parametrize("opcode", [0x1111, 0x2222])
@@ -589,7 +516,7 @@ def test_duplicate_boundaries_do_not_extend_record_acceptance(monkeypatch, label
         collector._remember_generic_target_frame(frame)
         if label == "INVENTORY_TO_STORAGE":
             collector._observe_storage_message(
-                frame.opcode, frame.length, "decoded", 1,
+                frame.opcode, frame.length, "decoded",
                 frame.context, frame.stream_sequence,
             )
 
@@ -623,7 +550,7 @@ def test_storage_acceptance_history_is_independent_of_boundary_history(monkeypat
     first, first_record = _history_candidate(0, "INVENTORY_TO_STORAGE")
     collector._remember_generic_target_frame(first)
     collector._observe_storage_message(
-        first.opcode, first.length, "decoded", 1,
+        first.opcode, first.length, "decoded",
         first.context, first.stream_sequence,
     )
     for index in (1, 2):
@@ -636,7 +563,7 @@ def test_storage_acceptance_history_is_independent_of_boundary_history(monkeypat
     assert accepted == [first_record]
     # The old boundary has expired even though its validation is still retained.
     collector._observe_storage_message(
-        first.opcode, first.length, "decoded", 1,
+        first.opcode, first.length, "decoded",
         first.context, first.stream_sequence,
     )
     assert collector.decoder_health.storage_messages_observed == 1

@@ -13,6 +13,9 @@ def _storage_record(
     operation: str | None,
     storage_id: int | None = None,
 ) -> LootEvent:
+    if storage_id is None:
+        # The decoder always carries the calibrated destination field's value.
+        storage_id = int.from_bytes(context, "little")
     return LootEvent(
         label="INVENTORY_TO_STORAGE",
         opcode=0x126D,
@@ -72,9 +75,8 @@ def test_live_storage_delta_exposes_canonical_destination_fields():
     ((0x00E5, "Valencia City"), (0x0259, "Shakatu")),
 )
 @pytest.mark.parametrize("operation", ("live", "snapshot"))
-@pytest.mark.parametrize("explicit_id", (True, False))
 def test_valencia_and_shakatu_names_preserve_numeric_destinations(
-    storage_id, name, operation, explicit_id,
+    storage_id, name, operation,
 ):
     location = storage_location(storage_id)
     assert location.name == name
@@ -83,7 +85,6 @@ def test_valencia_and_shakatu_names_preserve_numeric_destinations(
         _storage_record(
             context=storage_id.to_bytes(4, "little"),
             operation=operation,
-            storage_id=storage_id if explicit_id else None,
         )
     )
 

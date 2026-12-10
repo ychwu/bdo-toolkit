@@ -688,10 +688,7 @@ class _EventCollector:
             return
         for spec in storage_specs:
             missing = []
-            if (
-                spec.source_context_offset is None
-                or spec.source_context_length != 4
-            ):
+            if spec.source_context_offset is None:
                 missing.append("destination field")
             if spec.record_count_offset is None:
                 missing.append("record-count field")
@@ -720,11 +717,9 @@ class _EventCollector:
         opcode: int,
         message_length: int,
         status: str,
-        record_count: int,
         context: PacketContext,
         stream_sequence: Optional[int],
     ) -> None:
-        del record_count
         frame_key = (
             context.flow,
             context.flow_generation,
@@ -814,7 +809,7 @@ class _EventCollector:
                 ) == 0
                 and (
                     context_offset is None
-                    or context_offset + spec.source_context_length <= frame.length
+                    or context_offset + 4 <= frame.length
                 )
             ):
                 # Compact count-zero envelopes carry no item record. They are
@@ -825,7 +820,6 @@ class _EventCollector:
             frame.opcode,
             frame.length,
             "rejected",
-            0,
             frame.context,
             frame.stream_sequence,
         )

@@ -21,7 +21,7 @@ from ._protocol import (
     storage_location,
     PacketContext,
 )
-from ._reassembly import FlowManager
+from ._reassembly import FlowManager, StreamScanner
 from .events import BDOEvent, Flow
 
 
@@ -48,7 +48,7 @@ class _TeeScanner:
         self._stream_observer = stream_observer
         self._unhinted_tap = unhinted_tap
 
-    def feed(self, data, context) -> None:
+    def feed(self, data: bytes, context: PacketContext) -> None:
         if self._stream_observer is not None:
             self._stream_observer(data, context)
         if self._tap is not None:
@@ -57,7 +57,7 @@ class _TeeScanner:
             self._unhinted_tap.feed(data, context)
         self._primary.feed(data, context, framing=self._tap)
 
-    def scan_standalone(self, data, context) -> None:
+    def scan_standalone(self, data: bytes, context: PacketContext) -> None:
         if self._stream_observer is not None:
             self._stream_observer(data, context)
         if self._tap is not None:
@@ -93,14 +93,6 @@ def toolkit_event_from_record(event: LootEvent) -> BDOEvent:
     storage_id = event.storage_id
     if storage_id is not None and not 0 < storage_id <= 0xFFFFFFFF:
         storage_id = None
-    if (
-        is_storage
-        and storage_id is None
-        and event.source_context_candidate is not None
-        and len(event.source_context_candidate) == 4
-        and event.source_context_candidate != b"\x00" * 4
-    ):
-        storage_id = int.from_bytes(event.source_context_candidate, "little")
     location = storage_location(storage_id) if is_storage else None
     source = (
         None
@@ -201,13 +193,12 @@ class PacketEngine:
         unhinted_frame_observer: Optional[Callable[[BDOFrame], None]] = None,
     ) -> None:
         self.event_specs = tuple(event_specs)
-        self.events_found = 0
         self._on_event = on_event
         self._flow_state_evictions = 0
         # Counter-only: never extend across flow work, callbacks, or delivery.
         self._diagnostics_lock = Lock()
 
-        def build_scanner():
+        def build_scanner() -> StreamScanner:
             primary = TargetMessageScanner(
                 self._handle_record,
                 self.event_specs,
@@ -312,7 +303,6 @@ class PacketEngine:
     def _handle_record(self, event: LootEvent, raw_message: bytes) -> None:
         if self._is_duplicate_event(event, raw_message):
             return
-        self.events_found += 1
         self._on_event(event, raw_message)
 
     def _is_duplicate_event(self, event: LootEvent, raw_message: bytes) -> bool:

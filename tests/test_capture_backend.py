@@ -398,7 +398,6 @@ def test_padding_ack_cannot_poison_full_decoder_at_same_sequence() -> None:
     event, raw = callbacks[0]
     assert (event.item_id, event.quantity, event.stream_sequence) == (7001, 28, 1000)
     assert raw == frame
-    assert engine.events_found == 1
     assert engine.tcp_gap_resets == 0
 
 

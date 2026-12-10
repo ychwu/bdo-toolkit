@@ -1,4 +1,4 @@
-﻿"""Opcode profile helpers."""
+"""Opcode profile helpers."""
 
 from __future__ import annotations
 
