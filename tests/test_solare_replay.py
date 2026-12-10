@@ -2159,3 +2159,34 @@ def test_short_board_live_idle_closes_despite_trailing_small_traffic(verified_sh
     assert tracker.complete
     assert tracker.result.rich.record_count == 637
     assert not tracker._pending_boundaries and not tracker._boundary_frames
+
+
+def test_unsynchronized_stream_is_not_searched_again_for_every_segment():
+    from bdo_toolkit.solare._scanner import SolareDiscoveryStreamScanner
+
+    # Headers that never satisfy either synchronization proof, delivered in
+    # ordinary TCP-sized segments. Positions already rejected must not be
+    # tested again each time more bytes arrive.
+    stream = bytes([1, 0, 1, 7, 7]) * 80_000
+    tested = 0
+    frames: list[BDOFrame] = []
+    scanner = SolareDiscoveryStreamScanner(frames.append)
+    header_length = scanner._header_length
+
+    def counting_header_length(offset: int):
+        nonlocal tested
+        tested += 1
+        return header_length(offset)
+
+    scanner._header_length = counting_header_length  # type: ignore[method-assign]
+    context = PacketContext(
+        timestamp=1.0,
+        flow=FlowKey("10.0.0.1", 8889, "10.0.0.2", 50000),
+        stream_start=0,
+    )
+    for start in range(0, len(stream), 1460):
+        scanner.feed(stream[start : start + 1460], context)
+
+    assert frames == []
+    # Two proofs, each testing every position once (a few header reads each).
+    assert tested < 4 * len(stream)

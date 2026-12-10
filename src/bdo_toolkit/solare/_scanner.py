@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from heapq import heappop, heappush
 from typing import Callable, Optional
 
 from bdo_toolkit._protocol import BDOFrame, PacketContext
@@ -18,6 +19,32 @@ from ._constants import (
 
 def _u16le(data: bytes | bytearray, offset: int) -> int:
     return int.from_bytes(data[offset : offset + 2], "little")
+
+
+# Verdicts of one synchronization test at one buffer offset. A positive value
+# is the buffer length at which the verdict can first change.
+_PROVEN = 0
+_REJECTED = -1
+
+
+class _SyncSearch:
+    """Remember which stream positions a synchronization test has settled.
+
+    Bytes already buffered never change, so a rejected position stays rejected
+    and an undecided one can only change once enough later bytes arrive. Both
+    are recorded by absolute stream position so the unsynchronized buffer is
+    not searched again from its first byte for every arriving segment.
+    """
+
+    __slots__ = ("next_position", "waiting")
+
+    def __init__(self) -> None:
+        self.next_position = 0
+        self.waiting: list[tuple[int, int]] = []
+
+    def clear(self) -> None:
+        self.next_position = 0
+        self.waiting.clear()
 
 
 class SolareDiscoveryStreamScanner:
@@ -39,11 +66,19 @@ class SolareDiscoveryStreamScanner:
         self._buffer_start_sequence: Optional[int] = None
         self._locked = False
         self._frame_index = 0
+        # Bytes dropped from the front of the buffer so far; the absolute
+        # stream position of buffer offset zero.
+        self._discarded = 0
+        self._large_family_search = _SyncSearch()
+        self._generic_chain_search = _SyncSearch()
 
     def reset(self) -> None:
+        self._discarded += len(self._buffer)
         self._buffer.clear()
         self._buffer_start_sequence = None
         self._locked = False
+        self._large_family_search.clear()
+        self._generic_chain_search.clear()
         if self._reset_callback is not None:
             self._reset_callback()
 
@@ -107,6 +142,7 @@ class SolareDiscoveryStreamScanner:
         if byte_count <= 0:
             return
         del self._buffer[:byte_count]
+        self._discarded += byte_count
         if self._buffer_start_sequence is not None:
             self._buffer_start_sequence += byte_count
         if not self._buffer:
@@ -122,55 +158,82 @@ class SolareDiscoveryStreamScanner:
             return -1
         return message_length
 
-    def _has_sync_chain(self, offset: int) -> Optional[bool]:
+    def _generic_chain_verdict(self, offset: int) -> int:
         position = offset
         for index in range(DISCOVERY_SYNC_HEADERS):
             message_length = self._header_length(position)
             if message_length is None:
-                return None
+                return position + BDO_HEADER_SIZE
             if message_length < BDO_HEADER_SIZE:
-                return False
+                return _REJECTED
             if index == DISCOVERY_SYNC_HEADERS - 1:
-                return True
-            if position + message_length > len(self._buffer):
-                return None
+                return _PROVEN
             position += message_length
-        return True
+            if position > len(self._buffer):
+                return position + BDO_HEADER_SIZE
+        return _PROVEN
 
-    def _find_sync_offset(self) -> Optional[int]:
-        final_offset = len(self._buffer) - BDO_HEADER_SIZE
-        for offset in range(max(0, final_offset + 1)):
-            if self._has_sync_chain(offset) is True:
-                return offset
-        return None
+    def _large_family_verdict(self, offset: int) -> int:
+        message_length = self._header_length(offset)
+        if message_length is None or not (
+            DISCOVERY_MIN_FRAME_LENGTH
+            <= message_length
+            <= DISCOVERY_MAX_FRAME_LENGTH
+        ):
+            return _REJECTED
+        next_offset = offset + message_length
+        next_length = self._header_length(next_offset)
+        if next_length is None:
+            return next_offset + BDO_HEADER_SIZE
+        if next_length != message_length:
+            return _REJECTED
+        if _u16le(self._buffer, offset + 3) != _u16le(self._buffer, next_offset + 3):
+            return _REJECTED
+        return _PROVEN
 
-    def _find_repeated_large_family_offset(self) -> Optional[int]:
-        final_offset = len(self._buffer) - BDO_HEADER_SIZE
-        for offset in range(max(0, final_offset + 1)):
-            message_length = self._header_length(offset)
-            if message_length is None or not (
-                DISCOVERY_MIN_FRAME_LENGTH
-                <= message_length
-                <= DISCOVERY_MAX_FRAME_LENGTH
-            ):
-                continue
-            next_offset = offset + message_length
-            next_length = self._header_length(next_offset)
-            if next_length != message_length:
-                continue
-            if _u16le(self._buffer, offset + 3) != _u16le(
-                self._buffer, next_offset + 3
-            ):
-                continue
-            return offset
+    def _lowest_proven_offset(
+        self,
+        search: _SyncSearch,
+        verdict_at: Callable[[int], int],
+    ) -> Optional[int]:
+        """Return the lowest buffer offset the test proves, or ``None``.
+
+        Only positions whose verdict can differ from the previous call are
+        tested: undecided ones whose awaited bytes have arrived, then positions
+        that were not in the buffer before.
+        """
+
+        base = self._discarded
+        end = base + len(self._buffer)
+        waiting = search.waiting
+        due: list[int] = []
+        while waiting and waiting[0][0] <= end:
+            _, position = heappop(waiting)
+            if position >= base:
+                due.append(position)
+        due.sort()
+        first_new = max(search.next_position, base)
+        after_last = max(first_new, end - BDO_HEADER_SIZE + 1)
+        for positions in (due, range(first_new, after_last)):
+            for position in positions:
+                verdict = verdict_at(position - base)
+                if verdict == _PROVEN:
+                    return position - base
+                if verdict != _REJECTED:
+                    heappush(waiting, (base + verdict, position))
+        search.next_position = after_last
         return None
 
     def _scan(self, context: PacketContext) -> None:
         while True:
             if not self._locked:
-                sync_offset = self._find_repeated_large_family_offset()
+                sync_offset = self._lowest_proven_offset(
+                    self._large_family_search, self._large_family_verdict
+                )
                 if sync_offset is None:
-                    sync_offset = self._find_sync_offset()
+                    sync_offset = self._lowest_proven_offset(
+                        self._generic_chain_search, self._generic_chain_verdict
+                    )
                 if sync_offset is None:
                     if len(self._buffer) > DISCOVERY_SYNC_BUFFER_LIMIT:
                         self._discard_prefix(
@@ -180,6 +243,9 @@ class SolareDiscoveryStreamScanner:
                 if sync_offset:
                     self._discard_prefix(sync_offset)
                 self._locked = True
+                # A later loss of lock searches the then-current buffer afresh.
+                self._large_family_search.clear()
+                self._generic_chain_search.clear()
 
             message_length = self._header_length(0)
             if message_length is None:
