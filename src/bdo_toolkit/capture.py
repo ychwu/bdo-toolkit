@@ -46,7 +46,6 @@ from .filters import EventFilter
 from .origin_learning import CompanionObservation
 from .profiles import (
     OpcodeProfile,
-    OriginCompanionFamily,
     load_opcode_profile,
 )
 
@@ -185,20 +184,6 @@ def _load_profile_authority(
     )
 
 
-def _decrement_specs(
-    profile: OpcodeProfile,
-) -> tuple[DecrementSpec, ...]:
-    """Compatibility shim for the shared fail-closed runtime validator."""
-
-    return validate_runtime_profile(profile).decrement_specs
-
-
-def _origin_companion_families(
-    profile: OpcodeProfile,
-) -> tuple[OriginCompanionFamily, ...]:
-    return profile.origin_companion_families
-
-
 def _needs_origin_tracking(
     event_filter: Optional[EventFilter],
     origin_observer: Optional[Callable[[CompanionObservation], object]],
@@ -304,7 +289,7 @@ class _EventCollector:
                 decrement_specs=authority.decrement_specs,
                 emit=self._after_origin,
                 origin_observer=origin_observer,
-                known_companion_families=_origin_companion_families(profile),
+                known_companion_families=profile.origin_companion_families,
                 storage_delta_opcodes=(
                     spec.opcode
                     for spec in loaded_specs.specs
@@ -1032,8 +1017,10 @@ class LiveCaptureSession:
                 stats = capture.stats
         collector = self._collector
         engine = collector.engine if collector is not None else None
-        tcp_gap_resets = int(getattr(engine, "tcp_gap_resets", 0))
-        flow_state_evictions = int(getattr(engine, "flow_state_evictions", 0))
+        tcp_gap_resets = engine.tcp_gap_resets if engine is not None else 0
+        flow_state_evictions = (
+            engine.flow_state_evictions if engine is not None else 0
+        )
         pcap_received = stats.received
         pcap_dropped = stats.dropped
         pcap_interface_dropped = stats.interface_dropped
@@ -1120,9 +1107,7 @@ class LiveCaptureSession:
                 # The session is now fully addressable, so a startup diagnostic
                 # callback may safely call request_stop(). stop()/poll() remain
                 # rejected by the shared decoder-callback guard.
-                preflight = getattr(collector, "preflight", None)
-                if preflight is not None:
-                    preflight()
+                collector.preflight()
 
                 monitor = Thread(
                     target=self._monitor_stop_request,
@@ -1450,13 +1435,9 @@ class LiveCaptureSession:
 
     def _service_engine_clock(self) -> None:
         collector = self._collector
-        service_gaps = (
-            getattr(collector.engine, "service_gaps", None)
-            if collector is not None
-            else None
-        )
-        if service_gaps is None:
+        if collector is None:
             return
+        service_gaps = collector.engine.service_gaps
         try:
             with self._decoder_lock:
                 # The packet worker owns idle servicing as well as decoding.

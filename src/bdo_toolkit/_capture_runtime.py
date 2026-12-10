@@ -8,7 +8,6 @@ decoder finalization, and app-facing result delivery.
 
 from __future__ import annotations
 
-import inspect
 import math
 import os
 import time
@@ -514,25 +513,8 @@ class LivePacketCapture:
             bool(getattr(capture, "running", False)) or thread_alive
         ):
             try:
-                stop_method = capture.stop
-                try:
-                    parameters = inspect.signature(stop_method).parameters.values()
-                except (TypeError, ValueError):
-                    # The real supported Scapy backend accepts ``join``. This
-                    # fallback is for non-introspectable compatible wrappers.
-                    stop_method(join=False)
-                else:
-                    supports_join = any(
-                        parameter.name == "join"
-                        or parameter.kind is inspect.Parameter.VAR_KEYWORD
-                        for parameter in parameters
-                    )
-                    if supports_join:
-                        stop_method(join=False)
-                    else:
-                        # Lightweight test/application fakes may expose only a
-                        # synchronous no-argument stop method.
-                        stop_method()
+                # The thread is joined below with its own bounded deadline.
+                capture.stop(join=False)
             except BaseException as exc:
                 retain(exc)
 

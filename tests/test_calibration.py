@@ -737,7 +737,7 @@ def test_calibration_session_uses_shared_packet_capture_options(monkeypatch):
             self.running = True
             self.kwargs["started_callback"]()
 
-        def stop(self):
+        def stop(self, join: bool = True):
             self.running = False
 
     monkeypatch.setattr(
@@ -784,7 +784,7 @@ def test_calibration_session_can_disable_automatic_local_ip(monkeypatch):
             self.running = True
             self.kwargs["started_callback"]()
 
-        def stop(self):
+        def stop(self, join: bool = True):
             self.running = False
 
     monkeypatch.setattr(

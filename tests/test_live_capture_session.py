@@ -147,6 +147,9 @@ def live_fakes(monkeypatch):
             self.flush_calls = 0
             self.__class__.instances.append(self)
 
+        def preflight(self):
+            pass
+
         def emit(self, event):
             self.on_event(event)
 
@@ -175,7 +178,7 @@ def live_fakes(monkeypatch):
             if self.started_callback is not None:
                 self.started_callback()
 
-        def stop(self):
+        def stop(self, join: bool = True):
             self.stop_calls += 1
             self.running = False
 
@@ -1414,7 +1417,7 @@ def test_start_raises_async_sniffer_initialization_failure(live_fakes, monkeypat
             self.thread.start()
             self.thread.join()
 
-        def stop(self):
+        def stop(self, join: bool = True):
             raise self.exception
 
     monkeypatch.setattr("scapy.sendrecv.AsyncSniffer", FailingStartupSniffer)

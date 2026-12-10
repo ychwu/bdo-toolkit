@@ -56,7 +56,7 @@ class _FakeSniffer:
         if callable(callback):
             callback()
 
-    def stop(self) -> None:
+    def stop(self, join: bool = True) -> None:
         self.stop_calls += 1
         self.running = False
 

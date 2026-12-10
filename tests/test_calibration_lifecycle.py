@@ -39,7 +39,7 @@ class _ReadySniffer:
         assert callable(callback)
         callback()
 
-    def stop(self) -> None:
+    def stop(self, join: bool = True) -> None:
         self.stop_calls += 1
         self.running = False
 
@@ -65,7 +65,7 @@ class _DelayedReadySniffer(_ReadySniffer):
         self._readiness_thread = Thread(target=announce_ready, daemon=True)
         self._readiness_thread.start()
 
-    def stop(self) -> None:
+    def stop(self, join: bool = True) -> None:
         super().stop()
         if self._readiness_thread is not None:
             self._readiness_thread.join(timeout=2)
@@ -93,7 +93,7 @@ class _DeadStartupSniffer(_ReadySniffer):
 class _RaisingStopSniffer(_ReadySniffer):
     failure = OSError("capture stop failed")
 
-    def stop(self) -> None:
+    def stop(self, join: bool = True) -> None:
         self.stop_calls += 1
         # Model a backend that has stopped its thread but fails while reporting
         # or completing shutdown. The session must still finish flow cleanup.
