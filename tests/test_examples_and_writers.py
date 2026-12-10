@@ -15,23 +15,6 @@ from bdo_toolkit.writers import ConsoleEventWriter, JsonlEventWriter
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
-GUARDED_EXAMPLES = frozenset(
-    {
-        "async_calibrate_profile.py",
-        "async_calibration_progress.py",
-        "live_calibration_progress.py",
-        "async_live_capture.py",
-        "live_calibrate_loot_preview.py",
-        "live_calibrate_profile.py",
-        "live_character_load_snapshot.py",
-        "live_inventory_contents.py",
-        "live_item_state_search.py",
-        "live_mob_drops.py",
-        "live_town_storage_contents.py",
-        "live_transfer_log.py",
-        "live_worker_productions.py",
-    }
-)
 
 
 def _load_example(filename: str) -> ModuleType:
@@ -58,15 +41,15 @@ def _storage_event(
     )
 
 
-def test_examples_compile_and_guarded_examples_import() -> None:
+def test_every_example_imports_without_running() -> None:
     paths = sorted(EXAMPLES.glob("*.py"))
     assert paths
-    assert GUARDED_EXAMPLES <= {path.name for path in paths}
 
     for path in paths:
-        compile(path.read_text(encoding="utf-8"), str(path), "exec")
-        if path.name in GUARDED_EXAMPLES:
-            _load_example(path.name)
+        # Importing must have no effect: a script body outside the
+        # __main__ guard would parse arguments or open a capture here.
+        assert 'if __name__ == "__main__":' in path.read_text(encoding="utf-8"), path.name
+        _load_example(path.name)
 
 
 def test_transfer_examples_render_known_unknown_and_unavailable_destinations(
