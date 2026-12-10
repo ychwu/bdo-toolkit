@@ -1,9 +1,8 @@
 """Raw messages through the shared tracked-capture plumbing, opcode-free."""
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import NoReturn
 
 from .._protocol import BDOFrame, FlowKey
-from .._tracked_capture import TrackedFlowManager
 from ..capture import CaptureIntegrityError
 from ..events import Flow
 from .models import RawMessage
@@ -41,9 +40,3 @@ class RawTracker:
 
     def invalidate(self, reason: str) -> NoReturn:
         raise CaptureIntegrityError(reason)
-
-
-def raw_flow_manager(on_message: Callable[[RawMessage], None], ports: Iterable[int], *,
-                     live: bool = False) -> TrackedFlowManager[None]:
-    """A flow manager that hands every framed message to ``on_message``."""
-    return TrackedFlowManager(RawTracker(on_message), ports, live=live)

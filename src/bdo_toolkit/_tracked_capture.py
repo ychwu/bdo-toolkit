@@ -1,4 +1,4 @@
-"""Shared flow, replay and live-session plumbing for per-message trackers (raw, position, resource)."""
+"""Shared flow, replay and live-session plumbing for per-message trackers; Raw is the only user so far."""
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
 from dataclasses import asdict, dataclass
