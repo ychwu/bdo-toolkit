@@ -7,9 +7,9 @@ from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
-from typing import Any, Iterable, Optional
+from typing import Iterable, Optional
 
-from .._engine import _ITEM_MAX_ACTIVE_FLOWS, toolkit_event_from_record
+from .._engine import _ITEM_MAX_ACTIVE_FLOWS
 from .._protocol import (
     BDOFrame,
     EventSpec,
@@ -183,10 +183,6 @@ class _CharacterStateAccumulator:
         self._last_frame_end[flow] = (start + len(frame.message), remote)
         if len(self._last_frame_end) > _ITEM_MAX_ACTIVE_FLOWS:
             self._last_frame_end.popitem(last=False)
-
-    def observe_record(self, record: Any, raw_message: bytes) -> None:
-        del raw_message
-        self.observe_event(toolkit_event_from_record(record))
 
     def observe_event(self, event: BDOEvent) -> None:
         """Retain snapshot records and fail-neutral storage candidates."""

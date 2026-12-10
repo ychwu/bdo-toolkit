@@ -138,14 +138,6 @@ def toolkit_event_from_record(event: LootEvent) -> BDOEvent:
     )
 
 
-def _event_type_for_label(label: str) -> str:
-    return {
-        "LOOT_PREVIEW": "loot_preview",
-        "INVENTORY_TRANSFER": "item_received",
-        "INVENTORY_TO_STORAGE": "storage_delta",
-    }.get(label, label.lower())
-
-
 def _event_type_for_record(event: LootEvent) -> str:
     if event.label == "INVENTORY_TRANSFER":
         if event.source_context_candidate == CHARACTER_LOAD_CONTEXT:
@@ -157,12 +149,11 @@ def _event_type_for_record(event: LootEvent) -> str:
             return "inventory_record"
         return "item_received"
     if event.label == "INVENTORY_TO_STORAGE":
-        if event.storage_operation == "snapshot":
-            return "storage_snapshot"
-        if event.storage_operation == "live":
-            return "storage_delta"
+        # The decoder cannot tell a deposit from a hydration row. The origin
+        # tracker promotes a record to storage_delta and the hydration tracker
+        # promotes one to storage_snapshot; until then it stays neutral.
         return "storage_record"
-    return _event_type_for_label(event.label)
+    return event.label.lower()
 
 
 def _hex(value: Optional[bytes]) -> Optional[str]:

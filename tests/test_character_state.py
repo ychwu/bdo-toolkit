@@ -11,6 +11,7 @@ from bdo_toolkit import capture as capture_module
 from bdo_toolkit._item_state import inventory as inventory_module
 from bdo_toolkit._item_state import _records as records_module
 from bdo_toolkit._item_state import session as session_module
+from bdo_toolkit._engine import toolkit_event_from_record
 from bdo_toolkit._item_state.assembly import _CharacterStateAccumulator
 from bdo_toolkit.profiles import ProfileError
 from bdo_toolkit.character_state import (
@@ -828,7 +829,7 @@ def test_known_currency_id_requires_its_observed_container_pairing():
     assert item.container_name == "Main Inventory"
 
 
-def _snapshot_record(
+def _snapshot_loot_record(
     *,
     timestamp: float,
     sequence: int,
@@ -866,8 +867,14 @@ def _snapshot_record(
         stream_sequence=sequence,
         record_offset=36 if storage else 31,
         storage_id=storage_id if storage else None,
-        storage_operation="snapshot" if storage else None,
     )
+
+
+def _snapshot_record(*, storage: bool, **fields) -> BDOEvent:
+    event = toolkit_event_from_record(_snapshot_loot_record(storage=storage, **fields))
+    # The decoder leaves storage rows neutral; the hydration tracker is what
+    # promotes a confirmed cohort, so the helper applies the same promotion.
+    return replace(event, event_type="storage_snapshot") if storage else event
 
 
 def test_valencia_and_shakatu_equal_stack_counts_keep_contents_by_id():
@@ -876,7 +883,7 @@ def test_valencia_and_shakatu_equal_stack_counts_keep_contents_by_id():
         specs=(_storage_snapshot_spec(),),
     )
     for index, storage_id in enumerate((0x00E5, 0x0259), start=1):
-        accumulator.observe_record(
+        accumulator.observe_event(
             _snapshot_record(
                 timestamp=1.0 + index * 0.01,
                 sequence=index * 300,
@@ -886,7 +893,6 @@ def test_valencia_and_shakatu_equal_stack_counts_keep_contents_by_id():
                 item_id=7003,
                 quantity=index * 5,
             ),
-            b"",
         )
 
     state = accumulator.snapshot()
@@ -1000,33 +1006,30 @@ def test_latest_empty_inventory_generation_clears_earlier_items():
         profile_source="test",
         specs=(_inventory_snapshot_spec(),),
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
             storage=False,
             instance_byte=1,
         ),
-        b"",
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=2.0,
             sequence=200,
             storage=True,
             instance_byte=2,
         ),
-        b"",
     )
     accumulator.observe_frame(_empty_inventory_frame(timestamp=10.0, sequence=300))
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=11.0,
             sequence=400,
             storage=True,
             instance_byte=3,
         ),
-        b"",
     )
 
     state = accumulator.snapshot()
@@ -1316,14 +1319,13 @@ def test_character_load_uses_empty_envelopes_for_sparse_storage_hydration(
         profile_source="test",
         specs=(spec,),
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
             storage=False,
             instance_byte=1,
         ),
-        b"",
     )
 
     storage_ids = tuple(STORAGE_LOCATIONS)[:8]
@@ -1383,14 +1385,13 @@ def test_classified_nonempty_snapshot_keeps_leading_empty_envelopes_without_stri
         profile_source="test",
         specs=(spec,),
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
             storage=False,
             instance_byte=1,
         ),
-        b"",
     )
 
     storage_ids = tuple(STORAGE_LOCATIONS)[:10]
@@ -1447,14 +1448,13 @@ def test_empty_cohort_cannot_override_observed_multi_record_geometry():
         profile_source="test",
         specs=(spec,),
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
             storage=False,
             instance_byte=1,
         ),
-        b"",
     )
 
     storage_ids = tuple(STORAGE_LOCATIONS)[:10]
@@ -1525,7 +1525,7 @@ def test_empty_cohort_cannot_override_observed_multi_record_geometry():
 def test_character_state_does_not_merge_reused_four_tuple_generations():
     accumulator = _CharacterStateAccumulator(profile_source="test", specs=())
     for generation, timestamp, instance_byte in ((0, 1.0, 1), (1, 1.01, 2)):
-        accumulator.observe_record(
+        accumulator.observe_event(
             _snapshot_record(
                 timestamp=timestamp,
                 sequence=100,
@@ -1533,9 +1533,8 @@ def test_character_state_does_not_merge_reused_four_tuple_generations():
                 instance_byte=instance_byte,
                 flow_generation=generation,
             ),
-            b"",
         )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.10,
             sequence=200,
@@ -1544,9 +1543,8 @@ def test_character_state_does_not_merge_reused_four_tuple_generations():
             instance_byte=3,
             flow_generation=0,
         ),
-        b"",
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.11,
             sequence=200,
@@ -1555,7 +1553,6 @@ def test_character_state_does_not_merge_reused_four_tuple_generations():
             instance_byte=4,
             flow_generation=1,
         ),
-        b"",
     )
 
     state = accumulator.snapshot()
@@ -1574,7 +1571,7 @@ def test_sparse_empty_envelopes_do_not_cross_reused_flow_generations():
         profile_source="test",
         specs=(spec,),
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
@@ -1582,7 +1579,6 @@ def test_sparse_empty_envelopes_do_not_cross_reused_flow_generations():
             instance_byte=1,
             flow_generation=2,
         ),
-        b"",
     )
 
     storage_ids = tuple(STORAGE_LOCATIONS)[:8]
@@ -1630,14 +1626,13 @@ def test_all_empty_character_storage_preserves_an_unregistered_numeric_id():
         profile_source="test",
         specs=(spec,),
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
             storage=False,
             instance_byte=1,
         ),
-        b"",
     )
     unknown_storage_id = 0x12345678
     storage_ids = (
@@ -1673,14 +1668,13 @@ def test_unknown_empty_envelope_adds_to_decoded_destination_failure_count():
         profile_source="test",
         specs=(spec,),
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
             storage=False,
             instance_byte=1,
         ),
-        b"",
     )
 
     decoded_unknown_id = 0x12345678
@@ -1739,14 +1733,13 @@ def test_unknown_empty_envelope_adds_to_decoded_destination_failure_count():
 def test_repeated_inventory_observation_keeps_raw_and_state_counts_distinct():
     accumulator = _CharacterStateAccumulator(profile_source="test", specs=())
     for timestamp, sequence in ((1.0, 100), (1.1, 200)):
-        accumulator.observe_record(
+        accumulator.observe_event(
             _snapshot_record(
                 timestamp=timestamp,
                 sequence=sequence,
                 storage=False,
                 instance_byte=1,
             ),
-            b"",
         )
 
     state = accumulator.snapshot()
@@ -1768,7 +1761,7 @@ def test_missing_instance_records_are_excluded_from_distinct_stack_state():
     accumulator = _CharacterStateAccumulator(profile_source="test", specs=())
     for storage, base_sequence in ((False, 100), (True, 300)):
         for index in range(2):
-            accumulator.observe_record(
+            accumulator.observe_event(
                 _snapshot_record(
                     timestamp=1.0 + index / 10,
                     sequence=base_sequence + index * 100,
@@ -1778,7 +1771,6 @@ def test_missing_instance_records_are_excluded_from_distinct_stack_state():
                     quantity=5,
                     include_instance=False,
                 ),
-                b"",
             )
 
     state = accumulator.snapshot()
@@ -1843,7 +1835,7 @@ def test_unresolved_storage_destination_still_contributes_to_identity_coverage()
 def test_mixed_storage_identity_exposes_only_the_authoritative_stack():
     accumulator = _CharacterStateAccumulator(profile_source="test", specs=())
     for include_instance, instance_byte in ((True, 1), (False, 2)):
-        accumulator.observe_record(
+        accumulator.observe_event(
             _snapshot_record(
                 timestamp=1.0,
                 sequence=100,
@@ -1853,7 +1845,6 @@ def test_mixed_storage_identity_exposes_only_the_authoritative_stack():
                 quantity=5,
                 include_instance=include_instance,
             ),
-            b"",
         )
 
     state = accumulator.snapshot()
@@ -1926,14 +1917,13 @@ def test_item_state_record_limit_fails_closed_without_partial_snapshot():
         specs=(),
         capture_limits=limits,
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
             storage=False,
             instance_byte=1,
         ),
-        b"",
     )
 
     within_limit = accumulator.snapshot()
@@ -1942,14 +1932,13 @@ def test_item_state_record_limit_fails_closed_without_partial_snapshot():
     assert within_limit.diagnostics.capture_limits.max_snapshot_records == 1
 
     with pytest.raises(ItemStateCaptureLimitError) as raised:
-        accumulator.observe_record(
+        accumulator.observe_event(
             _snapshot_record(
                 timestamp=2.0,
                 sequence=200,
                 storage=False,
                 instance_byte=2,
             ),
-            b"",
         )
     error = raised.value
     assert error.limit_name == "max_snapshot_records"
@@ -1998,7 +1987,7 @@ def test_storage_item_then_empty_selects_atomic_latest_empty_state():
         profile_source="test",
         specs=(_storage_snapshot_spec(),),
     )
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=1.0,
             sequence=100,
@@ -2006,7 +1995,6 @@ def test_storage_item_then_empty_selects_atomic_latest_empty_state():
             instance_byte=1,
             quantity=5,
         ),
-        b"",
     )
     accumulator.observe_frame(_empty_storage_frame(timestamp=2.0, sequence=200))
 
@@ -2034,7 +2022,7 @@ def test_storage_empty_then_item_selects_latest_nonempty_state():
         specs=(_storage_snapshot_spec(),),
     )
     accumulator.observe_frame(_empty_storage_frame(timestamp=1.0, sequence=100))
-    accumulator.observe_record(
+    accumulator.observe_event(
         _snapshot_record(
             timestamp=2.0,
             sequence=200,
@@ -2042,7 +2030,6 @@ def test_storage_empty_then_item_selects_latest_nonempty_state():
             instance_byte=1,
             quantity=9,
         ),
-        b"",
     )
 
     state = accumulator.snapshot()
@@ -2094,7 +2081,7 @@ def test_repeated_storage_sweep_replaces_items_but_preserves_diagnostics():
         ),
     )
     for record in observations:
-        accumulator.observe_record(record, b"")
+        accumulator.observe_event(record)
 
     state = accumulator.snapshot()
     heidel = state.storages.by_id(0x0020)
@@ -2149,7 +2136,7 @@ def test_same_destination_after_chunk_gap_replaces_removed_instances():
         ),
     )
     for record in observations:
-        accumulator.observe_record(record, b"")
+        accumulator.observe_event(record)
 
     state = accumulator.snapshot()
     heidel = state.storages.by_id(0x0020)
@@ -2196,7 +2183,7 @@ def test_partial_later_storage_sweep_excludes_earlier_only_items():
         ),
     )
     for record in observations:
-        accumulator.observe_record(record, b"")
+        accumulator.observe_event(record)
 
     state = accumulator.snapshot()
     heidel = state.storages.by_id(0x0020)
@@ -2231,7 +2218,7 @@ def test_multiple_character_loads_report_only_the_latest_generation():
         _snapshot_record(timestamp=10.0, sequence=300, storage=False, instance_byte=3),
         _snapshot_record(timestamp=11.0, sequence=400, storage=True, instance_byte=4),
     ):
-        accumulator.observe_record(record, b"")
+        accumulator.observe_event(record)
 
     state = accumulator.snapshot()
 
@@ -2262,7 +2249,7 @@ def test_storage_only_capture_discloses_that_no_generation_boundary_exists():
         _snapshot_record(timestamp=2.0, sequence=200, storage=True, instance_byte=2),
         _snapshot_record(timestamp=11.0, sequence=400, storage=True, instance_byte=4),
     ):
-        accumulator.observe_record(record, b"")
+        accumulator.observe_event(record)
 
     state = accumulator.snapshot()
 
@@ -2568,7 +2555,7 @@ def test_live_character_load_surfaces_accumulation_limit_without_partial_result(
             nonlocal emitted
             emitted += 1
             engine._on_event(
-                _snapshot_record(
+                _snapshot_loot_record(
                     timestamp=float(emitted),
                     # The harness calls the collector callback directly and
                     # therefore supplies no generic frame-tap evidence. Model

@@ -876,7 +876,6 @@ class TargetMessageScanner:
             records.append((offset_delta, item_offset))
 
         storage_id: Optional[int] = None
-        storage_operation: Optional[str] = None
         if spec.label == "INVENTORY_TO_STORAGE" and records:
             if (
                 spec.source_context_offset is not None
@@ -892,8 +891,8 @@ class TargetMessageScanner:
             # are stateful: decrement evidence proves manual live activity,
             # the shared-token companion chain proves worker live activity,
             # and a hydration cohort proves snapshot state.  No patch-specific
-            # mode or token byte is consulted here.
-            storage_operation = "unknown"
+            # mode or token byte is consulted here, so every storage record
+            # leaves the decoder neutral.
 
         events: list[LootEvent] = []
         for record_index, (offset_delta, item_offset) in enumerate(records, 1):
@@ -954,7 +953,6 @@ class TargetMessageScanner:
                     record_index=record_index if len(records) > 1 else None,
                     record_count=len(records) if len(records) > 1 else None,
                     storage_id=storage_id,
-                    storage_operation=storage_operation,
                 )
             )
         if events:
