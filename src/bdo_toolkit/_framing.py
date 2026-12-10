@@ -23,7 +23,7 @@ _TRANSFER_QUANTITY_BYTES = 4
 _INVENTORY_SNAPSHOT_QUANTITY_BYTES = 8
 
 type MessageObserver = Callable[
-    [int, int, str, int, PacketContext, Optional[int]],
+    [int, int, str, PacketContext, Optional[int]],
     object,
 ]
 
@@ -699,11 +699,11 @@ class TargetMessageScanner:
             )
 
             valid_decodes: list[tuple[EventSpec, list[LootEvent]]] = []
-            for _, candidate_length, spec in complete_candidates:
+            for _, _, spec in complete_candidates:
                 source_context_candidate = None
                 if spec.source_context_offset is not None:
                     source_context_end = (
-                        spec.source_context_offset + spec.source_context_length
+                        spec.source_context_offset + 4
                     )
                     source_context_candidate = bytes(
                         message[spec.source_context_offset : source_context_end]
@@ -712,7 +712,6 @@ class TargetMessageScanner:
                 decoded_events = self._decode_events_from_message(
                     spec=spec,
                     message=message,
-                    message_length=candidate_length,
                     source_context_candidate=source_context_candidate,
                     context=context,
                     stream_sequence=stream_sequence,
@@ -743,13 +742,12 @@ class TargetMessageScanner:
                         else None
                     )
                     self._message_observer(
-                    storage_candidate.opcode,
-                    message_length,
-                    "decoded" if decoded_storage is not None else "rejected",
-                    len(decoded_storage[1]) if decoded_storage is not None else 0,
-                    context,
-                    stream_sequence,
-                )
+                        storage_candidate.opcode,
+                        message_length,
+                        "decoded" if decoded_storage is not None else "rejected",
+                        context,
+                        stream_sequence,
+                    )
 
             # Same-opcode layouts are alternatives, not an order-dependent
             # fallback list.  Decode only when exactly one layout proves its
@@ -779,7 +777,6 @@ class TargetMessageScanner:
         *,
         spec: EventSpec,
         message: bytes,
-        message_length: int,
         source_context_candidate: Optional[bytes],
         context: PacketContext,
         stream_sequence: Optional[int],
@@ -821,9 +818,8 @@ class TargetMessageScanner:
             else:
                 # None means this layout cannot use structural validation.
                 # A supported layout that fails it returns [] and must never
-                # reach this weaker configured-length/stride decoder.
-                if not _configured_message_length_matches_spec(spec, message_length):
-                    return None
+                # reach this weaker configured-stride decoder. _scan already
+                # proved the configured length for these layouts.
                 candidate_deltas = []
                 offset_delta = 0
                 while True:
@@ -950,7 +946,7 @@ class TargetMessageScanner:
                     source_context_candidate=source_context_candidate,
                     item_instance=item_instance,
                     storage_instance=storage_instance,
-                    message_length=message_length,
+                    message_length=len(message),
                     default_context=spec.default_context,
                     context=context,
                     stream_sequence=stream_sequence,

@@ -200,7 +200,6 @@ class EventSpec:
     min_message_length: int
     inventory_slot_offset: Optional[int] = None
     source_context_offset: Optional[int] = None
-    source_context_length: int = 4
     record_count_offset: Optional[int] = None
     item_instance_offset: Optional[int] = None
     storage_instance_offset: Optional[int] = None
@@ -236,14 +235,12 @@ class EventSpec:
         if self.source_context_offset is not None:
             if self.source_context_offset < 0:
                 raise ValueError(f"{self.label} source_context_offset must be >= 0")
-            if self.source_context_length <= 0:
-                raise ValueError(f"{self.label} source_context_length must be > 0")
         if self.record_count_offset is not None and self.record_count_offset < 0:
             raise ValueError(f"{self.label} record_count_offset must be >= 0")
         if self.label == "INVENTORY_TO_STORAGE":
             if (
                 self.source_context_offset is not None
-                and self.source_context_offset + self.source_context_length
+                and self.source_context_offset + 4
                 > self.item_offset
             ):
                 raise ValueError(

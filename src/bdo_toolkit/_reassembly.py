@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from threading import Lock, RLock
-from typing import Callable, Optional, Protocol
+from typing import Callable, Iterable, Optional, Protocol
 
 from ._protocol import (
     GAP_RESET_SECONDS,
@@ -58,15 +58,6 @@ class TCPFlowState:
     last_activity_at: Optional[float] = None
     fin_sequence: Optional[int] = None
     fin_observed_at: Optional[float] = None
-
-    def reset(self) -> None:
-        self.next_sequence = None
-        self.pending.clear()
-        self._clear_unanchored()
-        self.gap_started_at = None
-        self.fin_sequence = None
-        self.fin_observed_at = None
-        self.scanner.reset()
 
     def anchor_sequence(self, sequence: int) -> None:
         """Record a credible next-payload sequence without delivering bytes.
@@ -409,7 +400,7 @@ class FlowManager:
     def __init__(
         self,
         *,
-        server_ports,
+        server_ports: Iterable[int],
         scanner_factory: Callable[[], StreamScanner],
         max_flows: Optional[int] = None,
         on_flow_eviction: Optional[Callable[[], None]] = None,

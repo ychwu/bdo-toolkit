@@ -1,4 +1,4 @@
-﻿"""Command-line interface: ``bdo-toolkit <command>``."""
+"""Command-line interface: ``bdo-toolkit <command>``."""
 
 from __future__ import annotations
 

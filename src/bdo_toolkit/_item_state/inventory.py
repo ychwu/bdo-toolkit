@@ -319,7 +319,7 @@ def _frame_has_zero_context(frame: BDOFrame, spec: EventSpec) -> bool:
     if spec.source_context_offset is None:
         return False
     start = spec.source_context_offset
-    end = start + spec.source_context_length
+    end = start + 4
     return (
         end <= len(frame.message) and frame.message[start:end] == CHARACTER_LOAD_CONTEXT
     )

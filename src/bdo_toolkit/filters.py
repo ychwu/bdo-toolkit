@@ -1,4 +1,4 @@
-﻿"""Composable event filters for app-facing streams."""
+"""Composable event filters for app-facing streams."""
 
 from __future__ import annotations
 

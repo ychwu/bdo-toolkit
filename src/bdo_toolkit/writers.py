@@ -1,4 +1,4 @@
-﻿"""Output writers for decoded events."""
+"""Output writers for decoded events."""
 
 from __future__ import annotations
 
