@@ -218,7 +218,7 @@ def _install_live_fakes(
             assert isinstance(packet, bytes)
             collector.process_tcp_segment(
                 source_ip="198.51.100.10",
-                source_port=collector.ports[0],
+                source_port=collector.server_ports[0],
                 destination_ip="192.0.2.50",
                 destination_port=51000,
                 sequence=sequence,

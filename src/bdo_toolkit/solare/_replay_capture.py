@@ -38,7 +38,7 @@ class SolareFrameCollector:
         retain_frames: bool = True,
         defer_gap_timeouts: bool = False,
     ) -> None:
-        self.ports = validate_server_ports(ports)
+        self.server_ports = validate_server_ports(ports)
         self.frames: list[BDOFrame] = []
         self.payload_segments = 0
         self.payload_bytes = 0
@@ -50,7 +50,7 @@ class SolareFrameCollector:
         self._on_frame = on_frame
         self._on_traffic = on_traffic
         self._manager = FlowManager(
-            server_ports=self.ports,
+            server_ports=self.server_ports,
             scanner_factory=lambda: SolareDiscoveryStreamScanner(
                 self._accept_frame,
                 self._count_gap_reset,
@@ -108,7 +108,7 @@ class SolareFrameCollector:
         rst: bool = False,
         fin: bool = False,
     ) -> None:
-        if source_port in self.ports and payload:
+        if source_port in self.server_ports and payload:
             self.payload_segments += 1
             self.payload_bytes += len(payload)
             if self._on_traffic is not None:
