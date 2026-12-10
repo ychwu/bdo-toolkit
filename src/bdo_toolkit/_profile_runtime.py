@@ -6,16 +6,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Optional
 
-from ._deposit_origin import DecrementSpec
+from ._origin.models import DecrementSpec
 from ._protocol import MAX_TARGET_MESSAGE_LENGTH
-from ._specs import LoadedSpecProfile, _parse_opcode, event_specs_from_profile
+from ._specs import LoadedSpecProfile, event_specs_from_profile
 from .profiles import (
     OPCODE_PROFILE_SCHEMA_VERSION,
     OpcodeProfile,
     OriginCompanionFamily,
     ProfileError,
-    AgrisProfileLayout,
-    XPProfileLayout,
+    _parse_opcode,
 )
 
 
@@ -41,14 +40,6 @@ def validate_runtime_profile(profile: OpcodeProfile) -> RuntimeProfileValidation
         )
     if profile.active is not True:
         raise ProfileError(f"Opcode profile is inactive: {profile.path}")
-    if profile.xp is not None:
-        if not isinstance(profile.xp, XPProfileLayout):
-            raise ProfileError("xp must be an XPProfileLayout")
-        profile.xp.__post_init__()
-    if profile.agris is not None:
-        if not isinstance(profile.agris, AgrisProfileLayout):
-            raise ProfileError("agris must be an AgrisProfileLayout")
-        profile.agris.__post_init__()
 
     loaded_specs = event_specs_from_profile(profile)
     decrement_specs = tuple(

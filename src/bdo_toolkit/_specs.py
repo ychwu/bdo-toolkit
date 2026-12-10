@@ -7,20 +7,17 @@ from dataclasses import dataclass
 from typing import Iterable, Optional
 
 from ._protocol import MAX_TARGET_MESSAGE_LENGTH, EventSpec
-from .profiles import OpcodeProfile, ProfileError
+from .profiles import OpcodeProfile, ProfileError, _parse_opcode
 
 
 @dataclass(frozen=True)
 class LoadedSpecProfile:
-    active: bool
     specs: tuple[EventSpec, ...]
     source: str
 
 
 def event_specs_from_profile(profile: OpcodeProfile) -> LoadedSpecProfile:
-    """Convert one validated profile object into decoder event specs."""
-    if not profile.active:
-        return LoadedSpecProfile(active=False, specs=(), source=str(profile.path))
+    """Convert one active, validated profile object into decoder event specs."""
 
     specs: list[EventSpec] = []
     decodable_events = {"LOOT_PREVIEW", "INVENTORY_TRANSFER", "STORAGE_ITEM_DELTA"}
@@ -43,7 +40,6 @@ def event_specs_from_profile(profile: OpcodeProfile) -> LoadedSpecProfile:
     normalized = tuple(_dedupe_event_specs(specs))
     _validate_unambiguous_loot_specs(normalized, source=profile.path)
     return LoadedSpecProfile(
-        active=True,
         specs=normalized,
         source=str(profile.path),
     )
@@ -235,24 +231,6 @@ def _event_spec_from_entry(
         )
 
     return None
-
-
-def _parse_opcode(value: object) -> Optional[int]:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        opcode = value
-    elif isinstance(value, str):
-        try:
-            opcode = int(value, 16 if value.lower().startswith("0x") else 10)
-        except ValueError:
-            return None
-    else:
-        return None
-
-    if not 0 <= opcode <= 0xFFFF:
-        return None
-    return opcode
 
 
 def _optional_int(value: object) -> Optional[int]:

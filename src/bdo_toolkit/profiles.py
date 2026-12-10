@@ -176,11 +176,9 @@ class OpcodeProfile:
         if self.xp is not None:
             if not isinstance(self.xp, XPProfileLayout):
                 raise ProfileError("xp must be an XPProfileLayout or None")
-            self.xp.__post_init__()
         if self.agris is not None:
             if not isinstance(self.agris, AgrisProfileLayout):
                 raise ProfileError("agris must be an AgrisProfileLayout or None")
-            self.agris.__post_init__()
         object.__setattr__(
             self,
             "specs",
@@ -292,12 +290,6 @@ def _opcode_profile_from_data(data: Any, profile_path: Path) -> OpcodeProfile:
         _origin_companion_family(profile_path, index, entry)
         for index, entry in enumerate(raw_families)
     )
-    immutable_specs = MappingProxyType(
-        {
-            event: tuple(_freeze_profile_mapping(entry) for entry in entries)
-            for event, entries in normalized_specs.items()
-        }
-    )
     characters = None
     character_profile_error = None
     if "characters" in data:
@@ -311,7 +303,7 @@ def _opcode_profile_from_data(data: Any, profile_path: Path) -> OpcodeProfile:
         version=version_value,
         updated_at=updated_at_value,
         calibration_item_id=calibration_item_value,
-        specs=immutable_specs,
+        specs={event: tuple(entries) for event, entries in normalized_specs.items()},
         origin_companion_families=families,
         agris=_agris_layout(data.get("agris")),
         xp=_xp_layout(data.get("xp")),
@@ -344,19 +336,26 @@ def _thaw_profile_value(value: Any) -> Any:
     return value
 
 
-def _profile_opcode(value: object, location: str) -> int:
+def _parse_opcode(value: object) -> Optional[int]:
+    """Read a uint16 opcode from an integer or decimal/0x string, else None."""
+
     if isinstance(value, bool):
-        raise ProfileError(f"{location} must be a uint16")
+        return None
     if isinstance(value, int):
         opcode = value
     elif isinstance(value, str):
         try:
             opcode = int(value, 16 if value.lower().startswith("0x") else 10)
-        except ValueError as exc:
-            raise ProfileError(f"{location} must be a uint16") from exc
+        except ValueError:
+            return None
     else:
-        raise ProfileError(f"{location} must be a uint16")
-    if not 0 <= opcode <= 0xFFFF:
+        return None
+    return opcode if 0 <= opcode <= 0xFFFF else None
+
+
+def _profile_opcode(value: object, location: str) -> int:
+    opcode = _parse_opcode(value)
+    if opcode is None:
         raise ProfileError(f"{location} must be a uint16")
     return opcode
 
@@ -426,20 +425,7 @@ def _validate_profile_entry(
         raise ProfileError(
             f"event in {location} must match its containing {event!r} category"
         )
-    opcode = entry.get("opcode")
-    if isinstance(opcode, bool):
-        raise ProfileError(f"opcode in {location} must be a uint16")
-    if isinstance(opcode, str):
-        try:
-            opcode_number = int(opcode, 16 if opcode.lower().startswith("0x") else 10)
-        except ValueError as exc:
-            raise ProfileError(f"opcode in {location} must be a uint16") from exc
-    elif isinstance(opcode, int):
-        opcode_number = opcode
-    else:
-        raise ProfileError(f"opcode in {location} must be a uint16")
-    if not 0 <= opcode_number <= 0xFFFF:
-        raise ProfileError(f"opcode in {location} must be a uint16")
+    _profile_opcode(entry.get("opcode"), f"opcode in {location}")
 
     length = entry.get("length")
     if length is not None and (
