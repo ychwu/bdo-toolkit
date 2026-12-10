@@ -2489,8 +2489,8 @@ socket 2: 900304</code></pre></div>
 <li><strong>Explicit override.</strong> The <a href="#character-load-session/opt-character_profile"><code>character_profile=</code></a> argument.</li>
 <li><strong>Embedded section.</strong> The <code>characters</code> section of your opcode profile, which <a href="#cli/cmd-character-calibrate"><code>character-calibrate</code></a> writes.</li>
 <li><strong>Legacy sidecar.</strong> A <code>&lt;opcode-profile&gt;.characters.json</code> file next to the profile.</li>
-<li><strong>Built-in layout.</strong> The November 2026 NA/EU layout, tried only when the profile’s inventory decoder matches that era. Otherwise the roster is unavailable with a warning.</li>
 </ol>
+<p>If none is found, the roster is unavailable with a warning. No layout ships with the package.</p>
 <p>You normally need none of this: pass the combined profile and let the embedded section apply. Override it only to test a specific layout:</p>
 <pre data-file="layout_override.py"><code>from bdo_toolkit.item_state import CharacterLoadSession
 

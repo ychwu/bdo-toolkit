@@ -201,7 +201,7 @@ def corroborates_equipment(
 def assemble_characters(
     frames: tuple[BDOFrame, ...],
     inventory: InventorySnapshotSummary,
-    profile: CharacterLayoutProfile = NOVEMBER,
+    profile: CharacterLayoutProfile,
     *,
     remote_starts: set[_FrameKey],
     remote_ends: set[_FrameKey],

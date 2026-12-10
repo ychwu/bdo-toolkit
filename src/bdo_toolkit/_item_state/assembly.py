@@ -25,7 +25,7 @@ from ._records import (
     _frame_flow_generation_key,
     _frame_key,
 )
-from .character_profile import CharacterLayoutProfile, NOVEMBER
+from .character_profile import CharacterLayoutProfile
 from . import characters
 from .character_models import CharacterRoster
 from .inventory import _assemble_inventory, _latest_inventory_generation
@@ -71,10 +71,14 @@ class _CharacterStateAccumulator:
             raise TypeError("include_characters must be a bool")
         self.include_characters = include_characters or character_profile is not None
         self.character_profile_error = character_profile_error
-        self.character_profile = character_profile or NOVEMBER
-        self.character_tables = {
-            t.opcode: t for t in self.character_profile.tables.values()
-        }
+        # Characters decode only from a layout the caller supplied: an
+        # explicit override, the profile's own section, or its sidecar. No
+        # packaged layout is ever substituted.
+        self.character_profile = character_profile
+        tables = character_profile.tables if character_profile is not None else {}
+        self.character_tables = {t.opcode: t for t in tables.values()}
+        self._remote_opcode = tables["remote"].opcode if tables else None
+        self._portrait_table = tables.get("portrait")
         self.profile_source = profile_source
         self.capture_mode = capture_mode
         self.input_path = str(input_path) if input_path is not None else None
@@ -92,15 +96,7 @@ class _CharacterStateAccumulator:
         self.relevant_opcodes = {
             spec.opcode for spec in self.inventory_specs + self.storage_specs
         }
-        self.character_layout_supported = character_profile is not None or (
-            include_characters
-            and any(
-                spec.opcode == 0x14BE
-                and spec.repeat_stride == 224
-                and spec.item_offset == 29
-                for spec in self.inventory_specs
-            )
-        )
+        self.character_layout_supported = character_profile is not None
         if self.character_layout_supported and self.relevant_opcodes.intersection(self.character_tables):
             self.character_profile_error = "Character layout conflicts with an item decoder opcode."
         if self.character_profile_error:
@@ -176,7 +172,7 @@ class _CharacterStateAccumulator:
         start = frame.stream_sequence
         if start is None:
             return
-        remote = frame.opcode == self.character_profile.tables["remote"].opcode
+        remote = frame.opcode == self._remote_opcode
         if previous is not None and previous[0] == start and previous[1] != remote:
             boundary = self._remote_starts if remote else self._remote_ends
             boundary.add(_frame_key(frame))
@@ -275,7 +271,7 @@ class _CharacterStateAccumulator:
                 - (
                     1
                     if self.character_tables[frame.opcode]
-                    is self.character_profile.tables.get("portrait")
+                    is self._portrait_table
                     and generations_seen == 1
                     else 0
                 )
@@ -577,7 +573,7 @@ class _CharacterStateAccumulator:
             generation_selection = "none_no_hydration_boundary"
         roster = None
         if self.include_characters:
-            if self.character_layout_supported:
+            if self.character_profile is not None and self.character_layout_supported:
                 roster = characters.assemble_characters(
                     character_frames, inventory, self.character_profile,
                     remote_starts=remote_starts, remote_ends=remote_ends,
@@ -586,7 +582,7 @@ class _CharacterStateAccumulator:
                 roster = CharacterRoster(
                     warnings=(
                         self.character_profile_error
-                        or "Character layout unsupported for this inventory profile.",
+                        or "No character layout is available for this profile.",
                     )
                 )
         return CharacterStateSnapshot(
