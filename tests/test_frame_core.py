@@ -63,6 +63,7 @@ def kinds(records: list[Any]) -> list[str]:
 @pytest.fixture
 def fresh_selection(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     monkeypatch.setattr(_core, "_selected", None)
+    monkeypatch.delenv(_core.CORE_ENVIRONMENT_VARIABLE, raising=False)
     return monkeypatch
 
 
@@ -142,8 +143,43 @@ def test_the_choice_is_made_once(fresh_selection: pytest.MonkeyPatch) -> None:
         _core.core_info(require="fast")  # type: ignore[arg-type]
 
 
+def test_environment_can_force_the_python_core(fresh_selection: pytest.MonkeyPatch) -> None:
+    def never(name: str) -> object:
+        raise AssertionError("the extension must not even be imported")
+
+    fresh_selection.setattr(_core, "import_module", never)
+    fresh_selection.setenv(_core.CORE_ENVIRONMENT_VARIABLE, " Python ")
+
+    info = _core.core_info()
+
+    assert (info.name, info.reason) == ("python", "BDO_TOOLKIT_CORE=python")
+    assert _core.active_core_summary() == ("python", "python core (BDO_TOOLKIT_CORE=python)")
+    # Read once: a later change does not move a running process.
+    fresh_selection.setenv(_core.CORE_ENVIRONMENT_VARIABLE, "rust")
+    assert _core.core_info() is info
+
+
+def test_environment_can_require_the_rust_core(fresh_selection: pytest.MonkeyPatch) -> None:
+    missing = ModuleNotFoundError("No module named 'bdo_toolkit._framecore'")
+    missing.name = "bdo_toolkit._framecore"
+    fresh_selection.setattr(_core, "import_module", _importer(missing))
+    fresh_selection.setenv(_core.CORE_ENVIRONMENT_VARIABLE, "rust")
+
+    with pytest.raises(_core.CoreUnavailableError, match="BDO_TOOLKIT_CORE=rust"):
+        _core.core_info()
+    name, line = _core.active_core_summary()
+    assert name == "unavailable" and "not installed" in line
+
+
+def test_unknown_environment_value_is_an_error(fresh_selection: pytest.MonkeyPatch) -> None:
+    fresh_selection.setenv(_core.CORE_ENVIRONMENT_VARIABLE, "fast")
+
+    with pytest.raises(_core.CoreUnavailableError, match="must be 'python' or 'rust'"):
+        _core.core_info()
+
+
 @needs_core
-def test_built_extension_reports_the_rust_core() -> None:
+def test_built_extension_reports_the_rust_core(fresh_selection: pytest.MonkeyPatch) -> None:
     info = _core.core_info(require="rust")
 
     assert info.name == "rust" and info.reason is None
@@ -350,9 +386,8 @@ def test_internal_failure_raises_core_error_and_disables_that_core() -> None:
     with pytest.raises(_framecore.CoreError):
         core.finish()
 
-    # Another core is unaffected; nothing switched to the Python path.
+    # Another core object is unaffected.
     assert kinds(new_core().finish()) == ["End"]
-    assert _core.core_info().name == "rust"
 
 
 @needs_core
@@ -683,3 +718,67 @@ def test_eviction_is_announced_before_the_evicted_flow_is_drained() -> None:
     assert (records[3].generation, records[3].cause) == (1, "evicted")
     assert records[4].generation == 2
     assert core.counters()["flow_state_evictions"] == 1
+
+
+@needs_core
+def test_total_cap_resets_the_flow_holding_the_most_until_under_the_cap() -> None:
+    core = new_core(max_total_pending_bytes=60)
+    for port in (51000, 52000):
+        core.feed(1, 0.0, ipv4_tcp_packet(sequence=99, flags=0x02, destination_port=port))
+    # Flow 1 waits behind a hole with 40 bytes, flow 2 with 20: under the cap.
+    assert core.feed(1, 0.1, ipv4_tcp_packet(sequence=120, payload=frame(1, 20))) == []
+    assert core.feed(1, 0.2, ipv4_tcp_packet(sequence=150, payload=frame(2, 20))) == []
+    assert core.feed(1, 0.3, ipv4_tcp_packet(
+        sequence=120, payload=frame(3, 20), destination_port=52000)) == []
+    assert core.counters()["pending_bytes"] == 60
+
+    # One more byte anywhere exceeds the total; flow 1 holds the most.
+    records = core.feed(1, 0.4, ipv4_tcp_packet(
+        sequence=150, payload=frame(4, 5), destination_port=52000))
+
+    assert kinds(records) == ["Gap", "Frame"]
+    gap, released = records
+    assert (gap.generation, gap.resume_sequence, gap.lost_bytes, gap.cause) == (
+        1, 120, 20, "capacity")
+    assert (released.generation, released.opcode, released.timestamp) == (1, 1, 0.1)
+    counters = core.counters()
+    assert counters["pending_bytes"] == 45
+    assert counters["peak_pending_bytes"] == 65
+    assert counters["peak_flow_pending_bytes"] == 40
+    assert (counters["gap_capacity_total"], counters["gap_capacity"]) == (1, 1)
+    assert counters["tcp_gap_resets"] == 1
+
+
+@needs_core
+def test_total_cap_repeats_and_starts_a_flow_that_has_no_origin_yet() -> None:
+    core = new_core(max_total_pending_bytes=30)
+    core.feed(1, 0.0, ipv4_tcp_packet(sequence=99, flags=0x02))
+    core.feed(1, 0.1, ipv4_tcp_packet(sequence=120, payload=frame(1, 10)))
+    core.feed(1, 0.2, ipv4_tcp_packet(sequence=140, payload=frame(2, 10)))
+    core.feed(1, 0.3, ipv4_tcp_packet(sequence=160, payload=frame(3, 10)))
+    # A connection first seen mid-stream: 25 bytes that prove no boundary.
+    records = core.feed(1, 0.4, ipv4_tcp_packet(
+        sequence=5000, payload=frame(9, 40)[:25], destination_port=52000))
+
+    # 55 held. Flow 1 (30) gives up one hole, leaving 20 against 25. The
+    # newcomer is then the largest holder; it has no stream position, so it
+    # starts at its earliest byte without a gap and holds nothing.
+    assert kinds(records) == ["FlowStart", "Gap", "Frame"]
+    assert (records[1].generation, records[1].cause) == (1, "capacity")
+    counters = core.counters()
+    assert counters["pending_bytes"] == 20
+    assert (counters["gap_capacity_total"], counters["tcp_gap_resets"]) == (1, 1)
+
+    (completed,) = core.feed(1, 0.5, ipv4_tcp_packet(
+        sequence=5025, payload=frame(9, 40)[25:], destination_port=52000))
+    assert (completed.generation, completed.stream_sequence, completed.length) == (2, 5000, 40)
+
+
+@needs_core
+def test_total_cap_can_be_switched_off_and_must_be_positive() -> None:
+    core = new_core(max_total_pending_bytes=None, max_pending_bytes=None)
+    core.feed(1, 0.0, ipv4_tcp_packet(sequence=99, flags=0x02))
+    assert core.feed(1, 0.1, ipv4_tcp_packet(sequence=120, payload=bytes(1400))) == []
+    assert core.counters()["gap_capacity_total"] == 0
+    with pytest.raises(ValueError, match="max_total_pending_bytes"):
+        new_core(max_total_pending_bytes=0)

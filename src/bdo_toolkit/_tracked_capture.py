@@ -9,8 +9,10 @@ from typing import NoReturn, Protocol, Self, cast
 from ._capture_backend import iter_pcap_file, make_packet_handler, open_packet_writer, validate_server_ports
 from ._capture_options import LiveCaptureOptions
 from ._capture_runtime import LivePacketCapture
+from ._core import CoreName, core_info
+from ._core_capture import CoreFlowManager, iter_capture_file, make_core_packet_handler
 from ._framing import FrameCollectorScanner
-from ._observation_session import ObservationSession
+from ._observation_session import ObservationManager, ObservationSession
 from ._protocol import BDOFrame, FlowKey
 from ._reassembly import FlowManager
 
@@ -44,6 +46,8 @@ class CaptureHealth:
     pcap_interface_dropped: int | None = None
     capture_buffer_bytes: int | None = None
     cleanup_incomplete: bool = False
+    # Which packet-to-frame core produced these counts: "rust" or "python".
+    core: CoreName = "python"
 
     @property
     def capture_is_clean(self) -> bool:
@@ -104,8 +108,16 @@ class TrackedReplay[R, S](Iterator[R]):
         self._max_pending = max_pending
         self._pending: deque[R] = deque()
         self._tracker = make_tracker(self._enqueue)
-        self._manager = TrackedFlowManager(self._tracker, ports)
-        self._packets = cast(Generator[None, None, None], iter_pcap_file(Path(path), self._manager))
+        # Decided once per process; a replay never changes core midway.
+        self._core = core_info().name
+        self._manager: TrackedFlowManager[S] | CoreFlowManager[S]
+        if self._core == "rust":
+            self._manager = CoreFlowManager(self._tracker, ports)
+            packets = iter_capture_file(Path(path), self._manager)
+        else:
+            self._manager = TrackedFlowManager(self._tracker, ports)
+            packets = iter_pcap_file(Path(path), self._manager)
+        self._packets = cast(Generator[None, None, None], packets)
         self._processed = 0
         self._closed = self._finished = False
         self._error: BaseException | None = None
@@ -128,7 +140,7 @@ class TrackedReplay[R, S](Iterator[R]):
         return CaptureHealth(packets_processed=self._processed, packets_accepted=self._processed,
                              messages_observed=self._manager.messages,
                              tcp_gap_resets=self._manager.tcp_gap_resets,
-                             flow_state_evictions=self._manager.evictions)
+                             flow_state_evictions=self._manager.evictions, core=self._core)
 
     def __iter__(self) -> Self:
         return self
@@ -191,11 +203,24 @@ class TrackedLiveSession[R, S](ObservationSession[R, S]):
             raise TypeError("live_options must be LiveCaptureOptions or None")
         options = live_options or LiveCaptureOptions()
         self._tracker = make_tracker(self._publish)
-        self._tracked_manager: TrackedFlowManager[S] = TrackedFlowManager(self._tracker, options.ports, live=True)
-        super().__init__(label=label, snapshot=self._tracker.snapshot, manager=self._tracked_manager,
+        # Decided once per process; a session never changes core midway.
+        self._core = core_info().name
+        self._tracked_manager: TrackedFlowManager[S] | CoreFlowManager[S]
+        handler_factory: Callable[..., Callable[[object], None]]
+        if self._core == "rust":
+            core_manager: CoreFlowManager[S] = CoreFlowManager(self._tracker, options.ports, live=True)
+            self._tracked_manager = core_manager
+            handler_factory = lambda manager: make_core_packet_handler(core_manager)  # noqa: E731
+        else:
+            self._tracked_manager = TrackedFlowManager(self._tracker, options.ports, live=True)
+            handler_factory = lambda manager: make_packet_handler(manager)  # noqa: E731
+        # The session only services gaps and finishes the manager; segments
+        # reach it through the handler built above.
+        super().__init__(label=label, snapshot=self._tracker.snapshot,
+                         manager=cast(ObservationManager, self._tracked_manager),
                          refresh=lambda now: None, live_options=options, capture_seconds=capture_seconds,
                          save_pcap=save_pcap, capture_factory=lambda **kw: LivePacketCapture(**kw),
-                         handler_factory=lambda manager: make_packet_handler(manager),
+                         handler_factory=handler_factory,
                          writer_factory=lambda path: open_packet_writer(path))
 
     @property
@@ -211,8 +236,8 @@ class TrackedLiveSession[R, S](ObservationSession[R, S]):
                 packets_processed=self._processed, packets_accepted=self._accepted,
                 messages_observed=self._tracked_manager.messages,
                 packet_queue_overflows=self._packet_overflows, event_queue_overflows=self._event_overflows,
-                tcp_gap_resets=self._manager.tcp_gap_resets, flow_state_evictions=self._tracked_manager.evictions,
+                tcp_gap_resets=self._tracked_manager.tcp_gap_resets, flow_state_evictions=self._tracked_manager.evictions,
                 pcap_received=self._stats.received, pcap_dropped=self._stats.dropped,
                 pcap_interface_dropped=self._stats.interface_dropped,
                 capture_buffer_bytes=self._stats.capture_buffer_bytes,
-                cleanup_incomplete=self._cleanup_incomplete)
+                cleanup_incomplete=self._cleanup_incomplete, core=self._core)

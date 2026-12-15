@@ -11,6 +11,7 @@ import sys
 from typing import Any, Literal
 
 from ._capture_options import LiveCaptureOptions
+from ._core import active_core_summary
 from ._protocol import DEFAULT_SERVER_PORTS
 
 
@@ -111,6 +112,8 @@ class CaptureDiagnosis:
             "candidates": [asdict(candidate) for candidate in self.candidates],
             "messages": list(self.messages),
             "proposals": [proposal.to_dict() for proposal in self.proposals],
+            # "rust" or "python": the packet-to-frame core this process uses.
+            "core": active_core_summary()[0],
         }
 
 

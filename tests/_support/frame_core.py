@@ -585,6 +585,10 @@ def dissect(data: bytes, timestamp: float = 0.0, link_type: int = 1) -> Any:
 
 
 def core_available() -> bool:
-    from bdo_toolkit._core import core_info
+    """Is the compiled extension built? Independent of which core is selected."""
 
-    return core_info().name == "rust"
+    try:
+        import bdo_toolkit._framecore  # noqa: F401
+    except ModuleNotFoundError:
+        return False
+    return True

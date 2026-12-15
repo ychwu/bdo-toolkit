@@ -7,21 +7,29 @@ extension that is not installed selects the Python core; an extension that
 is present but does not load, or speaks another interface version, is an
 error and never a silent switch.
 
-Nothing in the public sessions uses the compiled core yet.
+The environment variable ``BDO_TOOLKIT_CORE`` is read once, at selection:
+``python`` forces the Python core even when the extension is installed, and
+``rust`` makes a missing extension an error. Unset or empty selects the
+compiled core when it is installed.
+
+Raw replay and the Raw live session run on the selected core. Every other
+session uses the Python reassembler and framer whatever is selected.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from importlib import import_module
 from threading import Lock
 from types import ModuleType
 from typing import Literal, Optional
 
 # Must equal ``_framecore.INTERFACE_VERSION``.
-INTERFACE_VERSION = 1
+INTERFACE_VERSION = 2
 
 _EXTENSION = "bdo_toolkit._framecore"
+CORE_ENVIRONMENT_VARIABLE = "BDO_TOOLKIT_CORE"
 
 CoreName = Literal["rust", "python"]
 
@@ -51,12 +59,26 @@ _selected: Optional[tuple[CoreInfo, Optional[ModuleType]]] = None
 
 
 def _select() -> tuple[CoreInfo, Optional[ModuleType]]:
+    wanted = os.environ.get(CORE_ENVIRONMENT_VARIABLE, "").strip().lower()
+    if wanted not in ("", "python", "rust"):
+        raise CoreUnavailableError(
+            f"{CORE_ENVIRONMENT_VARIABLE} must be 'python' or 'rust', got {wanted!r}"
+        )
+    if wanted == "python":
+        return (
+            CoreInfo("python", None, INTERFACE_VERSION, f"{CORE_ENVIRONMENT_VARIABLE}=python"),
+            None,
+        )
     try:
         module = import_module(_EXTENSION)
     except ModuleNotFoundError as exc:
         if exc.name != _EXTENSION:
             raise CoreUnavailableError(
                 f"the compiled frame core could not be imported: {exc}"
+            ) from exc
+        if wanted == "rust":
+            raise CoreUnavailableError(
+                f"{CORE_ENVIRONMENT_VARIABLE}=rust, but the compiled frame core is not installed"
             ) from exc
         return (
             CoreInfo("python", None, INTERFACE_VERSION, "compiled core is not installed"),
@@ -99,6 +121,20 @@ def core_info(*, require: Optional[CoreName] = None) -> CoreInfo:
             f"the {require} core was required, but this process runs the {info.describe()}"
         )
     return info
+
+
+def active_core_summary() -> tuple[str, str]:
+    """The active core's name and one describing line, for diagnostics.
+
+    Never raises: an installed but unusable core is reported as
+    ``("unavailable", reason)`` so that a diagnosis can still be shown.
+    """
+
+    try:
+        info = core_info()
+    except CoreUnavailableError as exc:
+        return "unavailable", f"unavailable: {exc}"
+    return info.name, info.describe()
 
 
 def load_frame_core() -> ModuleType:
