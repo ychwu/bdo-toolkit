@@ -105,9 +105,7 @@ for every script, its prerequisites, and the guide that explains it.
 
 ## Support
 
-For questions, contact me on Discord: `._.__.__._._.__._____.__._.___.`
-
-For bugs and feature requests, [open a GitHub issue](https://github.com/ychwu/bdo-toolkit/issues).
+For questions, bug reports, and feature requests, join the [BDX Discord server](https://discord.gg/qx6hptVFhf) or [open a GitHub issue](https://github.com/ychwu/bdo-toolkit/issues).
 
 ## License
 
