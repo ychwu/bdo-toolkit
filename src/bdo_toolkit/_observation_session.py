@@ -1,4 +1,4 @@
-"""Private bounded observation-session lifecycle shared by Agris, XP and GrindSession."""
+"""Private bounded observation-session lifecycle shared by the hub sessions and GrindSession."""
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -12,15 +12,43 @@ from typing import Any, Callable, Protocol, Self
 
 from ._capture_options import LiveCaptureOptions
 from ._capture_runtime import CaptureEndpoint, CaptureStats, LivePacketCapture, _attach_cleanup_owner
-from ._capture_backend import SegmentConsumer
 from .capture import CaptureIntegrityError
 
 
-class ObservationManager(SegmentConsumer, Protocol):
-    @property
-    def tcp_gap_resets(self) -> int: ...
+# The longest wait on the caller's own thread. Deliveries, errors and the end
+# of the session wake it at once; only Ctrl+C may have to wait this long, on
+# Windows with a Python whose lock waits a signal cannot interrupt.
+CALLER_WAIT_SECONDS = 0.25
+# Quiet time that shows no captured packet is still on its way to the decoder.
+# Wall-clock TCP gaps may only be judged after it.
+_QUIET_SECONDS = 0.05
+_STATS_SECONDS = 1.0
 
+
+class ObservationManager(Protocol):
     def service_gaps(self, now: float) -> int: ...
+
+    def finish(self) -> None: ...
+
+
+class WakeableQueue[T](Queue[T]):
+    """A bounded queue whose one consumer can also be woken without an item."""
+
+    _woken = False
+
+    def wake(self) -> None:
+        with self.mutex:
+            self._woken = True
+            self.not_empty.notify_all()
+
+    def wait(self, timeout: float) -> bool:
+        """Wait for an item or a wake-up; False when ``timeout`` passed."""
+        with self.not_empty:
+            if not self._qsize() and not self._woken:
+                self.not_empty.wait(timeout)
+            signalled = self._woken or bool(self._qsize())
+            self._woken = False
+            return signalled
 
 
 class ObservationSession[T, S]:
@@ -39,7 +67,8 @@ class ObservationSession[T, S]:
                  capture_seconds: float | None, save_pcap: str | Path | None,
                  capture_factory: Callable[..., LivePacketCapture],
                  handler_factory: Callable[..., Callable[[object], None]],
-                 writer_factory: Callable[..., Any]) -> None:
+                 writer_factory: Callable[..., Any],
+                 next_due: Callable[[], float | None] | None = None) -> None:
         if live_options is not None and not isinstance(live_options, LiveCaptureOptions):
             raise TypeError("live_options must be LiveCaptureOptions or None")
         if capture_seconds is not None and (isinstance(capture_seconds, bool)
@@ -49,8 +78,11 @@ class ObservationSession[T, S]:
         self._options = live_options or LiveCaptureOptions()
         self._label, self._snapshot, self._refresh = label, snapshot, refresh
         self._capture_factory, self._handler_factory, self._writer_factory = capture_factory, handler_factory, writer_factory
-        self._events: Queue[T] = Queue(self._options.event_queue_size)
-        self._packets: Queue[object] = Queue(self._options.packet_queue_size)
+        # When the decoder next has work without a packet, in wall-clock time.
+        # Without it the worker looks every _QUIET_SECONDS.
+        self._next_due = next_due
+        self._events: WakeableQueue[T] = WakeableQueue(self._options.event_queue_size)
+        self._packets: WakeableQueue[object] = WakeableQueue(self._options.packet_queue_size)
         self._manager = manager
         self._status = snapshot()
         self._seconds = capture_seconds
@@ -111,7 +143,12 @@ class ObservationSession[T, S]:
             if self._error is None:
                 self._error = error
             self._stop_reason = "error"
+        self._request_stop()
+        self._events.wake()
+
+    def _request_stop(self) -> None:
         self._stop_requested.set()
+        self._packets.wake()
 
     def raise_if_failed(self) -> None:
         error = self.error
@@ -126,11 +163,16 @@ class ObservationSession[T, S]:
         except Full:
             with self._state_lock:
                 self._packet_overflows += 1
-            error = CaptureIntegrityError(f"{self._label} packet queue overflow; capture incomplete")
-            self._record_error(error)
-            raise error
+            self._packets_overflowed()
+            return
         with self._state_lock:
             self._accepted += 1
+
+    def _packets_overflowed(self) -> None:
+        """The packet queue refused a packet; runs on the capture thread."""
+        error = CaptureIntegrityError(f"{self._label} packet queue overflow; capture incomplete")
+        self._record_error(error)
+        raise error
 
     def _publish(self, balance: T) -> None:
         try:
@@ -152,8 +194,13 @@ class ObservationSession[T, S]:
         stats = capture.stats if final else capture.snapshot_stats()
         with self._state_lock:
             self._stats = stats
-        if (stats.dropped or 0) > 0 or (stats.interface_dropped or 0) > 0:
-            raise CaptureIntegrityError(f"{self._label} capture backend reported dropped packets")
+        dropped = (stats.dropped or 0) + (stats.interface_dropped or 0)
+        if dropped > 0:
+            self._driver_dropped(dropped)
+
+    def _driver_dropped(self, total: int) -> None:
+        """The capture driver reports ``total`` lost packets so far."""
+        raise CaptureIntegrityError(f"{self._label} capture backend reported dropped packets")
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -175,7 +222,6 @@ class ObservationSession[T, S]:
             self.raise_if_failed()
         except BaseException as primary:
             self._record_error(primary)
-            self._stop_requested.set()
             try:
                 self.stop()
             except BaseException as cleanup:
@@ -196,6 +242,26 @@ class ObservationSession[T, S]:
             self._update_status()
         with self._state_lock:
             self._processed += 1
+
+    def _idle(self, now: float) -> None:
+        """The wire was quiet and nothing is queued: advance the timers."""
+        self._manager.service_gaps(now)
+        self._refresh(now)
+        self._update_status()
+
+    def _between_packets(self) -> None:
+        """Called on the decode thread before each packet and each wait."""
+
+    def _wait_seconds(self, *moments: float | None) -> float:
+        """How long the worker may wait for a packet; ``moments`` are monotonic."""
+        if self._next_due is None:
+            return _QUIET_SECONDS
+        now = time.monotonic()
+        waits = [moment - now for moment in moments if moment is not None]
+        due = self._next_due()
+        if due is not None:
+            waits.append(due - time.time())
+        return max(_QUIET_SECONDS, min(waits, default=_STATS_SECONDS))
 
     def _run(self) -> None:
         try:
@@ -222,17 +288,15 @@ class ObservationSession[T, S]:
                     break
                 if time.monotonic() >= next_stats:
                     self._read_stats()
-                    next_stats = time.monotonic() + 1.0
+                    next_stats = time.monotonic() + _STATS_SECONDS
+                self._between_packets()
                 try:
-                    packet = self._packets.get(timeout=0.05)
+                    packet = self._packets.get_nowait()
                 except Empty:
                     # No dequeued packet is outstanding here. A queued backlog
                     # must never be treated as a wall-clock TCP gap.
-                    if self._packets.empty():
-                        now = time.time()
-                        self._manager.service_gaps(now)
-                        self._refresh(now)
-                        self._update_status()
+                    if not self._packets.wait(self._wait_seconds(next_stats, deadline)):
+                        self._idle(time.time())
                 else:
                     self._process(packet)
         except BaseException as exc:
@@ -266,6 +330,7 @@ class ObservationSession[T, S]:
             except BaseException as exc:
                 self._record_error(exc)
         while True:
+            self._between_packets()
             try:
                 packet = self._packets.get_nowait()
             except Empty:
@@ -295,13 +360,14 @@ class ObservationSession[T, S]:
         if self.error is None:
             self._on_clean_stop()
         self._stopped.set()
+        self._events.wake()
 
     def stop(self) -> None:
         if not self._start_attempted:
             raise RuntimeError(f"{self._label} session was not started")
         if self._worker is current_thread():
             raise RuntimeError(f"{self._label} stop() cannot join its decoder thread")
-        self._stop_requested.set()
+        self._request_stop()
         with self._lifecycle_lock:
             worker = self._worker
             if worker is not None and worker.is_alive():
@@ -342,13 +408,8 @@ class ObservationSession[T, S]:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     return None
-                try:
-                    balance = self._events.get(timeout=min(0.05, remaining) if remaining is not None else 0.05)
-                except Empty:
-                    pass
-                else:
-                    self.raise_if_failed()
-                    return balance
+                self._events.wait(CALLER_WAIT_SECONDS if remaining is None
+                                  else min(CALLER_WAIT_SECONDS, remaining))
         finally:
             self._consumer_lock.release()
 

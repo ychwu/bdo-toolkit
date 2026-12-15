@@ -4,6 +4,7 @@ import pytest
 import bdo_toolkit
 from bdo_toolkit.raw import DEFAULT_RAW_EVENT_QUEUE_SIZE, LiveRawSession, replay_raw
 from bdo_toolkit import _tracked_capture as module
+from bdo_toolkit._captured_packets import CapturedPacket
 from bdo_toolkit import CaptureIntegrityError, LiveCaptureOptions
 from bdo_toolkit._capture_runtime import CaptureStats
 from test_agris_session import FakeCapture, wait_stopped
@@ -109,15 +110,13 @@ def test_missing_file_is_reported(tmp_path):
 
 
 def sniffed_packet(raw, index, at):
-    """One whole message as the capture socket delivers it: dissected from bytes."""
+    """One whole message as the capture delivers it: the bytes of one packet."""
     from scapy.all import Ether, IP, TCP, Raw
 
     seq = ISN + 1 + sum(len(m) for m in MESSAGES[:index])
     built = (Ether() / IP(src=SERVER[0], dst=CLIENT[0])
              / TCP(sport=SERVER[1], dport=CLIENT[1], seq=seq, flags="PA") / Raw(raw))
-    packet = Ether(bytes(built))
-    packet.time = at
-    return packet
+    return CapturedPacket(1, at, bytes(built))
 
 
 @pytest.fixture

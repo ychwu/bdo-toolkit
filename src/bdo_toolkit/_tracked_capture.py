@@ -1,35 +1,39 @@
-"""Shared flow, replay and live-session plumbing for per-message trackers; Raw is the only user so far."""
+"""Standalone replays and live sessions: one feature module on a hub of its own.
+
+Raw, XP and Agris share this plumbing. Nothing is isolated here: whatever the
+module raises ends the replay or session, and every loss fails closed.
+"""
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import NoReturn, Protocol, Self, cast
+from typing import Any, NoReturn, Self, cast
 
-from ._capture_backend import iter_pcap_file, make_packet_handler, open_packet_writer, validate_server_ports
 from ._capture_options import LiveCaptureOptions
 from ._capture_runtime import LivePacketCapture
-from ._core import CoreName, core_info
-from ._core_capture import CoreFlowManager, iter_capture_file, make_core_packet_handler
-from ._framing import FrameCollectorScanner
-from ._observation_session import ObservationManager, ObservationSession
-from ._protocol import BDOFrame, FlowKey
-from ._reassembly import FlowManager
+from ._captured_packets import CapturedPacket, open_captured_packet_writer
+from ._core import CoreName
+from ._frame_sources import iter_capture_file
+from ._hub import FrameHub, HubModule
+from ._observation_session import ObservationSession
 
 # Readings one packet may release at once, e.g. when a held-back gap fills.
 MAX_PENDING_READINGS = 4096
 
 
-class FrameTracker[S](Protocol):
-    def observe(self, frame: BDOFrame) -> None: ...
+class StandaloneModule[S](HubModule):
+    """A module that owns its whole session and raises at the first loss."""
 
-    def close_flow(self, flow: FlowKey) -> None: ...
+    def snapshot(self) -> S:
+        raise NotImplementedError
 
-    def snapshot(self) -> S: ...
+    def withdrawn(self, status: S, reason: str) -> S:
+        """``status`` after the session failed: no reading keeps authority."""
+        raise NotImplementedError
 
-    def failed_snapshot(self, reason: str) -> S: ...
-
-    def invalidate(self, reason: str) -> NoReturn: ...
+    def invalidate(self, reason: str) -> NoReturn:
+        raise NotImplementedError
 
 
 @dataclass(frozen=True)
@@ -60,87 +64,38 @@ class CaptureHealth:
         return {**asdict(self), "capture_is_clean": self.capture_is_clean}
 
 
-class TrackedFlowManager[S](FlowManager):
-    """Frames every server message into one tracker and counts them; gaps only miss readings."""
-
-    def __init__(self, tracker: FrameTracker[S], ports: Iterable[int], *, live: bool = False) -> None:
-        self.tracker = tracker
-        self.finishing = False
-        self.messages = 0
-        self.evictions = 0
-        super().__init__(server_ports=validate_server_ports(ports),
-                         scanner_factory=lambda: FrameCollectorScanner(self.observe),
-                         track_flow_generations=True, max_flows=64, max_pending_segments=2048,
-                         max_pending_bytes=8 * 1024 * 1024, defer_gap_timeouts=live,
-                         on_flow_close=self._closed, on_flow_eviction=self._evicted)
-
-    def observe(self, frame: BDOFrame) -> None:
-        self.messages += 1
-        self.tracker.observe(frame)
-
-    def _closed(self, flow: FlowKey) -> None:
-        # End of replay or capture is no logout.
-        if not self.finishing:
-            self.tracker.close_flow(flow)
-
-    def _evicted(self) -> None:
-        self.evictions += 1
-
-    def finish(self) -> None:
-        self.finishing = True
-        try:
-            super().finish()
-        finally:
-            self.finishing = False
-
-
 class TrackedReplay[R, S](Iterator[R]):
-    """Bounded single-consumer replay. Close early exits, preferably with 'with'.
-
-    EOF retains the last observed state. On failure status becomes invalid
-    and iteration raises. Closing early does not flush an incomplete packet tail.
-    """
+    """Bounded single-consumer replay; the base of the three public ones."""
 
     def __init__(self, path: str | Path, *, ports: Iterable[int], label: str,
-                 make_tracker: Callable[[Callable[[R], None]], FrameTracker[S]],
+                 make_module: Callable[[Callable[[R], None]], StandaloneModule[S]],
                  max_pending: int = MAX_PENDING_READINGS) -> None:
         self._label = label
         self._max_pending = max_pending
         self._pending: deque[R] = deque()
-        self._tracker = make_tracker(self._enqueue)
-        # Decided once per process; a replay never changes core midway.
-        self._core = core_info().name
-        self._manager: TrackedFlowManager[S] | CoreFlowManager[S]
-        if self._core == "rust":
-            self._manager = CoreFlowManager(self._tracker, ports)
-            packets = iter_capture_file(Path(path), self._manager)
-        else:
-            self._manager = TrackedFlowManager(self._tracker, ports)
-            packets = iter_pcap_file(Path(path), self._manager)
-        self._packets = cast(Generator[None, None, None], packets)
+        self._module = make_module(self._enqueue)
+        self._hub = FrameHub(ports)
+        self._hub.attach(self._module)
+        self._packets = cast(Generator[None, None, None], iter_capture_file(Path(path), self._hub))
         self._processed = 0
         self._closed = self._finished = False
         self._error: BaseException | None = None
 
     def _enqueue(self, reading: R) -> None:
         if len(self._pending) >= self._max_pending:
-            self._tracker.invalidate(f"{self._label} replay event bound exceeded")
+            self._module.invalidate(f"{self._label} replay event bound exceeded")
         self._pending.append(reading)
 
     @property
-    def error(self) -> BaseException | None:
-        return self._error
-
-    @property
     def status(self) -> S:
-        return self._tracker.failed_snapshot(str(self._error)) if self._error else self._tracker.snapshot()
+        status = self._module.snapshot()
+        return self._module.withdrawn(status, str(self._error)) if self._error else status
 
-    @property
-    def health(self) -> CaptureHealth:
-        return CaptureHealth(packets_processed=self._processed, packets_accepted=self._processed,
-                             messages_observed=self._manager.messages,
-                             tcp_gap_resets=self._manager.tcp_gap_resets,
-                             flow_state_evictions=self._manager.evictions, core=self._core)
+    def _health_counts(self) -> dict[str, Any]:
+        """What every feature's health reports about a replay."""
+        return {"packets_processed": self._processed, "packets_accepted": self._processed,
+                "tcp_gap_resets": self._hub.tcp_gap_resets, "flow_state_evictions": self._hub.evictions,
+                "core": self._hub.core}
 
     def __iter__(self) -> Self:
         return self
@@ -159,6 +114,7 @@ class TrackedReplay[R, S](Iterator[R]):
                     self._finished = True
                 else:
                     self._processed += 1
+                    self._hub.tick()
             return self._pending.popleft()
         except StopIteration:
             raise
@@ -175,10 +131,14 @@ class TrackedReplay[R, S](Iterator[R]):
             self._closed = True
             self._pending.clear()
             try:
+                # Closing a partial iterator must not flush its incomplete tail.
                 self._packets.close()
             except BaseException as exc:
-                self._error = self._error or exc
+                self._close_failed(exc)
                 raise
+
+    def _close_failed(self, error: BaseException) -> None:
+        self._error = self._error or error
 
     def __enter__(self) -> Self:
         return self
@@ -193,51 +153,60 @@ class TrackedReplay[R, S](Iterator[R]):
             exc_value.add_note(f"{self._label} replay cleanup also failed: {exc!r}")
 
 
-class TrackedLiveSession[R, S](ObservationSession[R, S]):
-    """Single-use live capture feeding one tracker; loss fails closed."""
+def checked_live_options(live_options: LiveCaptureOptions | None) -> LiveCaptureOptions:
+    if live_options is not None and not isinstance(live_options, LiveCaptureOptions):
+        raise TypeError("live_options must be LiveCaptureOptions or None")
+    return live_options or LiveCaptureOptions()
 
-    def __init__(self, *, label: str, make_tracker: Callable[[Callable[[R], None]], FrameTracker[S]],
+
+class HubSession[R, S](ObservationSession[R, S]):
+    """A live capture of undissected packets feeding a ``FrameHub``."""
+
+    def __init__(self, *, label: str, hub: FrameHub, snapshot: Callable[[], S],
+                 live_options: LiveCaptureOptions, capture_seconds: float | None,
+                 save_pcap: str | Path | None) -> None:
+        self._hub = hub
+        super().__init__(label=label, snapshot=snapshot, manager=hub, refresh=hub.tick,
+                         live_options=live_options, capture_seconds=capture_seconds, save_pcap=save_pcap,
+                         capture_factory=lambda **kw: LivePacketCapture(captured_bytes=True, **kw),
+                         handler_factory=lambda manager: self._feed,
+                         writer_factory=lambda path: open_captured_packet_writer(path),
+                         next_due=hub.next_deadline)
+
+    def _feed(self, packet: object) -> None:
+        assert isinstance(packet, CapturedPacket)
+        self._hub.feed(packet.link_type, packet.timestamp, packet.data)
+
+    def _health_counts(self) -> dict[str, Any]:
+        """What every health type reports about a live capture."""
+        with self._state_lock:
+            return {"packets_processed": self._processed, "packets_accepted": self._accepted,
+                    "packet_queue_overflows": self._packet_overflows,
+                    "tcp_gap_resets": self._hub.tcp_gap_resets, "flow_state_evictions": self._hub.evictions,
+                    "pcap_received": self._stats.received, "pcap_dropped": self._stats.dropped,
+                    "pcap_interface_dropped": self._stats.interface_dropped,
+                    "capture_buffer_bytes": self._stats.capture_buffer_bytes,
+                    "cleanup_incomplete": self._cleanup_incomplete, "core": self._hub.core}
+
+
+class TrackedLiveSession[R, S](HubSession[R, S]):
+    """Single-use live capture feeding one module; loss fails closed."""
+
+    def __init__(self, *, label: str, make_module: Callable[[Callable[[R], None]], StandaloneModule[S]],
                  live_options: LiveCaptureOptions | None, capture_seconds: float | None,
                  save_pcap: str | Path | None) -> None:
-        if live_options is not None and not isinstance(live_options, LiveCaptureOptions):
-            raise TypeError("live_options must be LiveCaptureOptions or None")
-        options = live_options or LiveCaptureOptions()
-        self._tracker = make_tracker(self._publish)
-        # Decided once per process; a session never changes core midway.
-        self._core = core_info().name
-        self._tracked_manager: TrackedFlowManager[S] | CoreFlowManager[S]
-        handler_factory: Callable[..., Callable[[object], None]]
-        if self._core == "rust":
-            core_manager: CoreFlowManager[S] = CoreFlowManager(self._tracker, options.ports, live=True)
-            self._tracked_manager = core_manager
-            handler_factory = lambda manager: make_core_packet_handler(core_manager)  # noqa: E731
-        else:
-            self._tracked_manager = TrackedFlowManager(self._tracker, options.ports, live=True)
-            handler_factory = lambda manager: make_packet_handler(manager)  # noqa: E731
-        # The session only services gaps and finishes the manager; segments
-        # reach it through the handler built above.
-        super().__init__(label=label, snapshot=self._tracker.snapshot,
-                         manager=cast(ObservationManager, self._tracked_manager),
-                         refresh=lambda now: None, live_options=options, capture_seconds=capture_seconds,
-                         save_pcap=save_pcap, capture_factory=lambda **kw: LivePacketCapture(**kw),
-                         handler_factory=handler_factory,
-                         writer_factory=lambda path: open_packet_writer(path))
+        options = checked_live_options(live_options)
+        self._module = make_module(self._publish)
+        hub = FrameHub(options.ports, live=True)
+        hub.attach(self._module)
+        super().__init__(label=label, hub=hub, snapshot=self._module.snapshot, live_options=options,
+                         capture_seconds=capture_seconds, save_pcap=save_pcap)
 
     @property
     def status(self) -> S:
         with self._state_lock:
             status, error = self._status, self._error
-        return self._tracker.failed_snapshot(str(error)) if error else status
+        return self._module.withdrawn(status, str(error)) if error else status
 
-    @property
-    def health(self) -> CaptureHealth:
-        with self._state_lock:
-            return CaptureHealth(
-                packets_processed=self._processed, packets_accepted=self._accepted,
-                messages_observed=self._tracked_manager.messages,
-                packet_queue_overflows=self._packet_overflows, event_queue_overflows=self._event_overflows,
-                tcp_gap_resets=self._tracked_manager.tcp_gap_resets, flow_state_evictions=self._tracked_manager.evictions,
-                pcap_received=self._stats.received, pcap_dropped=self._stats.dropped,
-                pcap_interface_dropped=self._stats.interface_dropped,
-                capture_buffer_bytes=self._stats.capture_buffer_bytes,
-                cleanup_incomplete=self._cleanup_incomplete, core=self._core)
+    def _health_counts(self) -> dict[str, Any]:
+        return {**super()._health_counts(), "event_queue_overflows": self._event_overflows}

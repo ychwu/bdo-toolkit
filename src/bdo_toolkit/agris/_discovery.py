@@ -74,7 +74,9 @@ class AgrisTracker:
         self._profile_layout = profile_layout
         self._families: dict[_FamilyKey, _Family] = {}
         self._column_count = 0
-        self._observed_frames = 0
+        # Counted here for a caller that feeds every frame. The packet hub
+        # withholds unwanted ones and sets the true count itself.
+        self.observed_frames = 0
         self._clock = 0.0
         self._selected: _CandidateKey | None = None
         self._unique: _CandidateKey | None = None
@@ -93,6 +95,32 @@ class AgrisTracker:
 
         return self._clock
 
+    @property
+    def connection(self) -> tuple[FlowKey, int] | None:
+        """The flow and generation of the selected layout, if any."""
+
+        return self._selected[0][:2] if self._selected is not None else None
+
+    @property
+    def learning(self) -> bool:
+        """Whether any evidence has been collected."""
+
+        return bool(self._families) or self._selected is not None
+
+    @property
+    def latest_balance(self) -> AgrisBalance | None:
+        """The newest decoded balance, also after an invalidation."""
+
+        return self._latest_balance
+
+    @property
+    def settles_at(self) -> float | None:
+        """When the one remaining candidate would be selected, if waiting."""
+
+        if self._invalid_reason is not None or self._unique is None or self._tracking:
+            return None
+        return self._unique_since + self.options.settle_seconds
+
     def invalidate(self, reason: str) -> NoReturn:
         """Latch the first integrity failure and withdraw current authority."""
 
@@ -106,7 +134,7 @@ class AgrisTracker:
             raise AgrisDetectionError(self._invalid_reason)
         if not math.isfinite(frame.context.timestamp):
             self.invalidate("A frame has a non-finite observation timestamp.")
-        self._observed_frames += 1
+        self.observed_frames += 1
         self._clock = max(self._clock, frame.context.timestamp)
         if self._profile_layout is not None:
             self._observe_profile(frame)
@@ -297,7 +325,7 @@ class AgrisTracker:
                 AgrisLayout(key[2], key[3], offset, cap_offset, _public_flow(key[0]), key[1])
                 for key, offset, cap_offset in self._candidates
             ),
-            observed_frames=self._observed_frames,
+            observed_frames=self.observed_frames,
             reason=self._invalid_reason,
         )
 

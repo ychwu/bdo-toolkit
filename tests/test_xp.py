@@ -12,8 +12,9 @@ from bdo_toolkit._capture_runtime import CaptureStats
 from bdo_toolkit._protocol import BDOFrame, FlowKey, PacketContext
 from bdo_toolkit.profiles import ProfileError, XPProfileLayout
 from bdo_toolkit.xp import LiveXPSession, XPTrackingError, replay_xp, update_xp_profile
-from bdo_toolkit.xp._tracker import XPTracker, XPFlowManager
-from bdo_toolkit.xp import session as module
+from bdo_toolkit.xp._module import XPStandaloneModule
+from bdo_toolkit.xp._tracker import XPTracker
+from bdo_toolkit import _tracked_capture as module
 from test_remote_profiles import _serve, _envelope
 from test_agris_session import FakeCapture, wait_stopped
 
@@ -116,18 +117,12 @@ def fake(monkeypatch):
         frames = [frame(100), frame(200)]
         def start(self):
             self.running = True
-            for f in self.frames:
-                try:
-                    self.callback(f)
-                except BaseException as exc:
-                    self.error = exc
-                    break
+            self.deliver(self.frames)
     def factory(**kwargs):
         capture = Capture(**kwargs)
         captures.append(capture)
         return capture
     monkeypatch.setattr(module, "LivePacketCapture", factory)
-    monkeypatch.setattr(module, "make_packet_handler", lambda manager: manager.tracker.observe)
     return Capture, captures
 
 
@@ -187,13 +182,12 @@ def test_native_loss_hides_reading_and_buffered_updates(tmp_path, fake, monkeypa
 
 
 def test_disconnect_vs_eof():
-    tracker = XPTracker(LAYOUT, lambda reading: None)
-    manager = XPFlowManager(tracker, (8889,))
-    tracker.observe(frame())
-    manager.finish()
-    assert tracker.reading is not None
+    xp = XPStandaloneModule(LAYOUT, lambda reading: None)
+    xp.on_frame(frame())
+    xp.on_flow_close(FLOW, 1, "finish")
+    assert xp.snapshot().reading is not None
     with pytest.raises(XPTrackingError, match="closed"):
-        tracker.close_flow(FLOW)
+        xp.on_flow_close(FLOW, 1, "fin")
 
 
 def write_capture(path, packets):

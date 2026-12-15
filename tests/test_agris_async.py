@@ -418,7 +418,9 @@ def test_real_sync_worker_async_delivery_and_owned_duration(monkeypatch):
     """Exercise actual sync ownership under the facade, with only I/O mocked."""
 
     from bdo_toolkit._capture_runtime import CaptureStats
-    from bdo_toolkit.agris import session as sync_module
+    from bdo_toolkit import _tracked_capture as sync_module
+    from bdo_toolkit._captured_packets import CapturedPacket
+    from bdo_toolkit.agris import LiveAgrisSession
     from bdo_toolkit.agris.models import AgrisBalance
     from bdo_toolkit.events import Flow
 
@@ -431,7 +433,7 @@ def test_real_sync_worker_async_delivery_and_owned_duration(monkeypatch):
     )
 
     class FakeCapture:
-        def __init__(self, *, capture_options, on_packet):
+        def __init__(self, *, capture_options, on_packet, captured_bytes):
             self.on_packet = on_packet
             self.running = False
             self.stopped = False
@@ -441,7 +443,7 @@ def test_real_sync_worker_async_delivery_and_owned_duration(monkeypatch):
 
         def start(self):
             self.running = True
-            self.on_packet(balance)
+            self.on_packet(CapturedPacket(1, 123.0, b"one packet"))
 
         def stop(self):
             self.running = False
@@ -459,9 +461,7 @@ def test_real_sync_worker_async_delivery_and_owned_duration(monkeypatch):
         session = module.AsyncLiveAgrisSession(
             expected_maximum_points=100_000, capture_seconds=0.1
         )
-        monkeypatch.setattr(
-            sync_module, "make_packet_handler", lambda manager: session._session._publish
-        )
+        monkeypatch.setattr(LiveAgrisSession, "_feed", lambda owner, packet: owner._publish(balance))
         async with session:
             assert [event async for event in session] == [balance]
             assert session.stopped

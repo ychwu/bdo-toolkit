@@ -26,7 +26,7 @@ jobs:
         run: python -c "from bdo_toolkit._core import core_info; print(core_info(require='rust').describe())"
       - name: Test
         run: pytest -q -W error
-      # Raw must behave the same when the Python core is forced.
+      # Raw, XP and Agris must behave the same when the Python core is forced.
       - name: Test with the Python core forced
         run: pytest -q -W error
         env:

@@ -11,7 +11,9 @@ from bdo_toolkit import CaptureIntegrityError, LiveCaptureOptions
 from bdo_toolkit._capture_runtime import CaptureStats
 from bdo_toolkit._protocol import BDOFrame, FlowKey, PacketContext
 from bdo_toolkit.agris import AgrisDiscoveryOptions, LiveAgrisSession
-from bdo_toolkit.agris import session as module
+from bdo_toolkit import _tracked_capture as module
+
+from _support.captured import captured_frames
 
 
 def frames(values=(99960, 99920, 99880, 99840, 99800, 99760)):
@@ -27,8 +29,9 @@ def frames(values=(99960, 99920, 99880, 99840, 99800, 99760)):
 
 
 class FakeCapture:
-    def __init__(self, *, capture_options, on_packet):
+    def __init__(self, *, capture_options, on_packet, captured_bytes=False):
         self.callback = on_packet
+        self.captured_bytes = captured_bytes
         self.running = False
         self.stopped = False
         self.cleanup_incomplete = False
@@ -39,9 +42,13 @@ class FakeCapture:
 
     def start(self):
         self.running = True
-        for frame in frames():
+        self.deliver(frames())
+
+    def deliver(self, frames):
+        # Hub sessions get packets; GrindSession's fixtures take the frames.
+        for item in captured_frames(frames) if self.captured_bytes else frames:
             try:
-                self.callback(frame)
+                self.callback(item)
             except BaseException as exc:
                 self.error = exc
                 break
@@ -69,7 +76,6 @@ def fake(monkeypatch):
         captures.append(result)
         return result
     monkeypatch.setattr(module, 'LivePacketCapture', factory)
-    monkeypatch.setattr(module, 'make_packet_handler', lambda manager: manager.tracker.observe)
     return captures
 
 
@@ -180,11 +186,11 @@ def test_raw_writer_writes_before_decode_failure_and_closes(fake, monkeypatch, t
             events.append('write')
         def close(self):
             events.append('close')
-    def bad_decode(packet):
+    def bad_decode(owner, packet):
         events.append('decode')
         raise primary
-    monkeypatch.setattr(module, 'open_packet_writer', lambda path: Writer())
-    monkeypatch.setattr(module, 'make_packet_handler', lambda manager: bad_decode)
+    monkeypatch.setattr(module, 'open_captured_packet_writer', lambda path: Writer())
+    monkeypatch.setattr(LiveAgrisSession, '_feed', bad_decode)
     owner = session(save_pcap=tmp_path / 'new.pcap')
     try:
         owner.start()

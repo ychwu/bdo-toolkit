@@ -17,7 +17,8 @@ import pytest
 
 from bdo_toolkit import _core, _tracked_capture
 from bdo_toolkit._protocol import BDOFrame, FlowKey
-from bdo_toolkit._tracked_capture import TrackedReplay
+from bdo_toolkit._captured_packets import CapturedPacket
+from bdo_toolkit._tracked_capture import CaptureHealth, StandaloneModule, TrackedReplay
 from bdo_toolkit.raw import LiveRawSession, replay_raw
 
 from _support.frame_core import core_available, ipv4_tcp_packet
@@ -51,24 +52,33 @@ def write_pcap(path: Path, packets: list[tuple[float, bytes]], link_type: int = 
     return path
 
 
-class Recorder:
-    """A tracker that records every call the plumbing makes."""
+class Recorder(StandaloneModule[None]):
+    """A module that records every call the hub makes."""
 
     def __init__(self, publish: Any) -> None:
         self.calls: list[tuple[Any, ...]] = []
 
-    def observe(self, observed: BDOFrame) -> None:
+    def on_frame(self, observed: BDOFrame) -> None:
         context = observed.context
         self.calls.append(("frame", context.flow, context.flow_generation, observed.index,
                            observed.stream_sequence, context.timestamp.hex(), observed.message))
 
-    def close_flow(self, flow: FlowKey) -> None:
-        self.calls.append(("close", flow))
+    def on_flow_start(self, flow: FlowKey, generation: int) -> None:
+        self.calls.append(("start", flow, generation))
+
+    def on_gap(self, flow: FlowKey, generation: int) -> None:
+        self.calls.append(("gap", flow, generation))
+
+    def on_evicted(self, flow: FlowKey, generation: int) -> None:
+        self.calls.append(("evicted", flow, generation))
+
+    def on_flow_close(self, flow: FlowKey, generation: int, cause: str) -> None:
+        self.calls.append(("close", flow, generation, cause))
 
     def snapshot(self) -> None:
         return None
 
-    def failed_snapshot(self, reason: str) -> None:
+    def withdrawn(self, status: None, reason: str) -> None:
         return None
 
     def invalidate(self, reason: str) -> Any:
@@ -90,14 +100,15 @@ def tracked(path: Path) -> tuple[list[tuple[Any, ...]], dict[str, object], str |
         return recorder[0]
 
     replay: TrackedReplay[Any, None] = TrackedReplay(
-        path, ports=(8884, 8885, 8889), label="Raw", make_tracker=make)
+        path, ports=(8884, 8885, 8889), label="Raw", make_module=make)
     error = None
     try:
         for _ in replay:
             pass
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-    return recorder[0].calls, health_fields(replay.health), error
+    health = CaptureHealth(messages_observed=replay._hub.messages, **replay._health_counts())
+    return recorder[0].calls, health_fields(health), error
 
 
 def on_both(monkeypatch: pytest.MonkeyPatch, path: Path) -> tuple[Any, Any]:
@@ -162,9 +173,11 @@ def test_closes_reach_the_tracker_but_not_at_end_of_input(
 
     assert actual == expected
     calls, health, error = actual
-    # Six evictions, a FIN, a RST and a reopened tuple; the 61 connections
-    # still open at the end of the file are not reported as closed.
-    assert sum(1 for call in calls if call[0] == "close") == 9
+    # Six evictions, a FIN, a RST and a reopened tuple; the 62 connections
+    # still open at the end of the file are told apart by their cause.
+    causes = [call[3] for call in calls if call[0] == "close"]
+    assert {cause: causes.count(cause) for cause in causes} == {
+        "evicted": 6, "fin": 1, "rst": 1, "reopened": 1, "finish": 62}
     assert (health["flow_state_evictions"], health["messages_observed"], error) == (6, 70, None)
 
 
@@ -198,7 +211,7 @@ def test_a_refused_packet_raises_the_same_error_at_the_same_place(
     assert actual == expected
     calls, health, error = actual
     assert error is not None and error.startswith("ValueError: ")
-    assert [call[6] for call in calls] == [frame(1, 12)]
+    assert [call[6] for call in calls if call[0] == "frame"] == [frame(1, 12)]
     assert health["packets_processed"] == 2
 
 
@@ -243,7 +256,7 @@ def test_a_link_layer_the_core_does_not_parse_still_replays(
     expected, actual = on_both(monkeypatch, path)
 
     assert actual == expected
-    assert [call[6] for call in actual[0]] == [frame(7, 30)]
+    assert [call[6] for call in actual[0] if call[0] == "frame"] == [frame(7, 30)]
     assert actual[2] is not None and "truncated" in actual[2]
 
 
@@ -261,7 +274,7 @@ def test_a_core_failure_fails_the_replay_and_never_switches_core(
     replay = replay_raw(path)
     assert next(replay).opcode == 1
     with pytest.raises(_framecore.CoreError):
-        replay._manager._core._fail_for_test()  # type: ignore[union-attr]
+        replay._hub._source._core._fail_for_test()  # type: ignore[attr-defined]
 
     with pytest.raises(_framecore.CoreError, match="failed earlier"):
         next(replay)
@@ -272,11 +285,7 @@ def test_a_core_failure_fails_the_replay_and_never_switches_core(
 
 
 def sniffed(data: bytes, at: float) -> Any:
-    from scapy.layers.l2 import Ether
-
-    packet = Ether(data)
-    packet.time = at
-    return packet
+    return CapturedPacket(1, at, data)
 
 
 def test_live_session_with_a_hole_saves_and_replays_the_same_messages(
