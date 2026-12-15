@@ -502,6 +502,35 @@ def test_a_slow_reader_interrupts_only_its_own_module() -> None:
     assert [row.net_xp for row in drain(fast)] == [100, 101]
 
 
+@pytest.mark.parametrize("size", [1, 2, 3])
+def test_the_smallest_queues_recover_once_they_are_read(size: int) -> None:
+    wire, hub, module = Wire(), make_hub(), XPModule(XP, queue_size=size)
+    hub.attach(module)
+    for lap in range(3):
+        feed(hub, *(wire.send(xp(100 + 10 * lap + step)) for step in range(size + 2)))
+        assert module.status.state == "interrupted"
+        readings, notices = split(drain(module))
+        assert [row.net_xp for row in readings] == list(range(size))
+        assert len(notices) == (1 if lap == 0 else 2)
+
+
+def test_a_module_that_fails_while_ending_stays_isolated() -> None:
+    class BadEnd(Recorder):
+        def ended(self, error: BaseException | None) -> None:
+            raise LookupError("a bug at the end")
+
+    wire, hub = Wire(), make_hub()
+    bad, worse, good = BadEnd(), BadEnd(), Recorder()
+    slot = hub.attach(bad)
+    hub.attach(worse)
+    hub.attach(good)
+    hub.detach(slot)
+    feed(hub, wire.send(raw_frame(1, 20)))
+    hub.close(None)
+    assert isinstance(bad.error, LookupError) and isinstance(worse.error, LookupError)
+    assert good.frames == 1 and good.end == [None]
+
+
 def test_reader_waits_until_an_item_an_end_or_the_timeout() -> None:
     reader: ModuleReader[int] = ModuleReader(2)
     started = time.monotonic()

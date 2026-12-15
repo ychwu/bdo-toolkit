@@ -83,7 +83,10 @@ class HubModule:
         """Publish status for other threads, after a packet that touched it."""
 
     def failed(self, error: Exception) -> None:
-        """The hub stopped feeding this module because it raised ``error``."""
+        """The hub stopped feeding this module because it raised ``error``.
+
+        Must not raise itself.
+        """
 
     def ended(self, error: BaseException | None) -> None:
         """Detached, or the capture is over; ``error`` is what ended it."""
@@ -156,7 +159,7 @@ class FrameHub:
             self._slots = tuple(other for other in self._slots if other is not slot)
             self._rebuild()
             if slot.error is None:
-                slot.module.ended(None)
+                slot.call(slot.module.ended, None)
 
     def remove(self, module: HubModule) -> None:
         """Detach by module; harmless when it is not attached."""
@@ -170,7 +173,7 @@ class FrameHub:
         self._rebuild()
         for slot in slots:
             slot.attached = False
-            slot.module.ended(error)
+            slot.call(slot.module.ended, error)
 
     def _rebuild(self) -> None:
         everything = tuple(slot for slot in self._slots if slot.opcodes is None)
@@ -327,8 +330,8 @@ class ModuleReader[R]:
 
     A full queue does not stop the capture: ``put`` refuses, the module
     reports an interruption, and the queue takes readings again once the
-    consumer has worked off half of it. Interruption notices are always
-    accepted; there are at most a few per refusal.
+    consumer has worked off half of it. Break notices are always accepted and
+    do not count against the bound; without readings there are at most two.
     """
 
     def __init__(self, limit: int) -> None:
@@ -336,6 +339,7 @@ class ModuleReader[R]:
             raise ValueError("queue_size must be a positive integer")
         self._limit = limit
         self._items: deque[R | ModuleInterrupted | ModuleResumed] = deque()
+        self._readings = 0  # How many of the items are readings.
         self._changed = Condition()
         self._full = self._closed = False
         self._error: BaseException | None = None
@@ -343,10 +347,11 @@ class ModuleReader[R]:
 
     def put(self, item: R) -> bool:
         with self._changed:
-            if len(self._items) >= self._limit:
+            if self._readings >= self._limit:
                 self._full = True
                 self.overflows += 1
                 return False
+            self._readings += 1
             self._items.append(item)
             self._changed.notify()
             return True
@@ -358,7 +363,7 @@ class ModuleReader[R]:
 
     def ready(self) -> bool:
         """False while the consumer still has to catch up after a refusal."""
-        if self._full and len(self._items) <= self._limit // 2:
+        if self._full and self._readings <= self._limit // 2:
             self._full = False
         return not self._full
 
@@ -391,7 +396,10 @@ class ModuleReader[R]:
                 if remaining <= 0:
                     return None
                 self._changed.wait(min(remaining, CALLER_WAIT_SECONDS))
-            return self._items.popleft()
+            item = self._items.popleft()
+            if not isinstance(item, (ModuleInterrupted, ModuleResumed)):
+                self._readings -= 1
+            return item
 
 
 class SharedModule[R](HubModule):
