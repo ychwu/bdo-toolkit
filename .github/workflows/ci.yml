@@ -17,13 +17,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - name: Show Rust toolchain
+        run: rustc --version && cargo --version
       - name: Install
         run: pip install -e ".[dev]"
+      # Without this the frame core tests would skip instead of fail.
+      - name: Require the compiled core in the test install
+        run: python -c "from bdo_toolkit._core import core_info; print(core_info(require='rust').describe())"
       - name: Test
         run: pytest -q -W error
       - name: Type check
         run: mypy src/bdo_toolkit
       - name: Build wheel
         run: pip wheel . --no-deps --wheel-dir dist
+      # A wheel that would run the Python fallback must never pass CI.
+      - name: Require the compiled core in the built wheel
+        shell: bash
+        run: |
+          ls dist/bdo_toolkit-*-cp314-abi3-*.whl
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          if [ -x "$RUNNER_TEMP/wheel-venv/Scripts/python.exe" ]; then
+            wheel_python="$RUNNER_TEMP/wheel-venv/Scripts/python.exe"
+          else
+            wheel_python="$RUNNER_TEMP/wheel-venv/bin/python"
+          fi
+          "$wheel_python" -m pip install dist/bdo_toolkit-*.whl
+          cd "$RUNNER_TEMP"
+          "$wheel_python" -c "from bdo_toolkit._core import core_info, load_frame_core; print(core_info(require='rust').describe()); core = load_frame_core().FrameCore(server_ports=(8889,)); assert type(core.finish()[-1]).__name__ == 'End'"
       - name: Smoke-test CLI
         run: bdo-toolkit --version
