@@ -213,10 +213,10 @@ def _discover_inventory_tail_layout(
                     valid = False
                     break
                 code = codes[0]
-                if code not in _INVENTORY_CONTAINER_LABELS:
-                    valid = False
-                    break
-                observed_codes.add(code)
+                # Unknown bags must still have a consistent code and valid
+                # slots, but only recognized bags can establish the layout.
+                if code in _INVENTORY_CONTAINER_LABELS:
+                    observed_codes.add(code)
             if valid and len(observed_codes) >= 2:
                 candidates.append((slot_relative, container_relative))
 
@@ -245,9 +245,8 @@ def _discover_inventory_header_container_offset(
             if offset >= len(frame.message):
                 break
             code = frame.message[offset]
-            if code not in _INVENTORY_CONTAINER_LABELS:
-                break
-            codes.append(code)
+            if code in _INVENTORY_CONTAINER_LABELS:
+                codes.append(code)
         else:
             if len(set(codes)) >= 2:
                 candidates.append(offset)

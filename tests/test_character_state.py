@@ -549,6 +549,36 @@ def test_inventory_tail_layout_fails_closed_when_container_side_is_ambiguous():
     assert inventory_module._discover_inventory_tail_layout(groups) is None
 
 
+@pytest.mark.parametrize("header", [False, True])
+def test_unknown_bag_cannot_hide_known_inventory_or_supply_wallet_balances(header):
+    groups = []
+    for index, code in enumerate((0x00, 0x18, 0x04, 0x42)):
+        if header:
+            group = _synthetic_inventory_header_group(sequence=300 + index, container_code=code)
+        else:
+            group = _synthetic_inventory_tail_group(
+                sequence=300 + index, stride=223, slot_relative=222,
+                container_relative=221, container_code=code,
+            )
+        frame, events, spec, stride = group
+        events[0] = replace(events[0], item_id=1)
+        groups.append(group)
+
+    summary = inventory_module._assemble_inventory(
+        (groups[0][2],),
+        tuple(frame for frame, _, _, _ in groups),
+        tuple(event for _, records, _, _ in groups for event in records),
+        generations_observed=1,
+    ).summary
+    assert summary.serialized_records == 12
+    assert summary.unclassified_records == 3
+    assert summary.container(0).occupied_stacks == 3
+    assert summary.container(4).name == "Ship Inventory"
+    assert summary.currency_balance_records == 1
+    assert summary.currency("Silver").container_code == 0x18
+    assert summary.container(0x42) is None
+
+
 def test_inventory_tail_layout_fails_closed_for_an_unknown_container_code():
     groups = [
         _synthetic_inventory_tail_group(

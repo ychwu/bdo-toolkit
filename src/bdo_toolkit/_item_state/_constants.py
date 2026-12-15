@@ -20,6 +20,7 @@ _INVENTORY_CONTAINER_LABELS: dict[int, tuple[str, str]] = {
     0x18: ("Global Currencies", "provisional"),
     0x0B: ("Enhancement Inventory", "provisional"),
     0x0C: ("Family Dispatch", "provisional"),
+    0x04: ("Ship Inventory", "provisional"),
 }
 _CURRENCY_NAMES: dict[tuple[int, int], str] = {
     (0x18, 1): "Silver",
