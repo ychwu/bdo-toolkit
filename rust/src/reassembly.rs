@@ -21,6 +21,9 @@ pub struct Limits {
     pub max_flows: usize,
     pub max_pending_segments: usize,
     pub max_pending_bytes: Option<usize>,
+    /// Out-of-order bytes held by all flows together. The Python path has
+    /// no such bound.
+    pub max_total_pending_bytes: Option<usize>,
     pub idle_seconds: Option<f64>,
     /// True for the "service" clock: packets never expire a gap.
     pub defer_gap_timeouts: bool,
@@ -499,6 +502,20 @@ impl FlowState {
         self.resume_after_fin_gap(env);
     }
 
+    /// Give up the oldest hole because the core as a whole holds too much.
+    /// Always releases at least one stored segment.
+    fn shed_for_total_cap(&mut self, limits: &Limits, env: &mut Env) {
+        if !self.unanchored.is_empty() {
+            // No stream position exists yet, so there is no gap to report:
+            // start at the earliest byte seen, as capacity pressure on one
+            // flow already does.
+            self.commit_unanchored(None, limits, env);
+        } else {
+            env.counters.inc(C::gap_capacity_total);
+            self.resume_after_gap("capacity", limits, env);
+        }
+    }
+
     /// Account for bytes still buffered when the state is dropped.
     fn retire(&mut self, env: &mut Env) {
         env.counters
@@ -636,6 +653,9 @@ impl FlowManager {
             );
         }
 
+        // Only the flow just touched can have grown.
+        let holding = state.pending_bytes() > 0;
+
         if !segment.rst && state.fin_sequence.is_some() && state.fin_is_reassembled() {
             self.close(index, "fin", env);
             return;
@@ -644,13 +664,54 @@ impl FlowManager {
         if segment.rst {
             // An abortive close: drain what is available and drop the state.
             self.close(index, "rst", env);
-        } else if segment.fin {
+            return;
+        }
+        if segment.fin {
             // FIN can race ahead of earlier payload; keep the state until
             // every byte through FIN is contiguous.
             let fin_sequence = sequence + syn_offset + segment.payload.len() as i64;
             state.mark_fin(fin_sequence, timestamp);
             if state.fin_is_reassembled() {
                 self.close(index, "fin", env);
+                return;
+            }
+        }
+        if holding {
+            self.enforce_total_cap(env);
+        }
+    }
+
+    /// Record the peaks and, above the total cap, reset the flow holding
+    /// the most out-of-order bytes until the total is back under it.
+    fn enforce_total_cap(&mut self, env: &mut Env) {
+        loop {
+            let mut total = 0usize;
+            let mut largest = 0usize;
+            let mut holder = 0usize;
+            for (index, (_, state)) in self.flows.iter().enumerate() {
+                let bytes = state.pending_bytes();
+                total += bytes;
+                // Ties go to the least recently active flow.
+                if bytes > largest {
+                    largest = bytes;
+                    holder = index;
+                }
+            }
+            env.counters.raise(C::peak_pending_bytes, total as u64);
+            env.counters
+                .raise(C::peak_flow_pending_bytes, largest as u64);
+            let over = self
+                .limits
+                .max_total_pending_bytes
+                .is_some_and(|limit| total > limit);
+            if !over || largest == 0 {
+                return;
+            }
+            let limits = &self.limits;
+            let state = &mut self.flows[holder].1;
+            state.shed_for_total_cap(limits, env);
+            if state.fin_is_reassembled() {
+                self.close(holder, "fin", env);
             }
         }
     }

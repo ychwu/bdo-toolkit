@@ -23,7 +23,7 @@ use parse::{Parsed, PortSet};
 use reassembly::{FlowManager, Limits};
 
 /// Bumped whenever a record field, argument or meaning changes.
-const INTERFACE_VERSION: u32 = 1;
+const INTERFACE_VERSION: u32 = 2;
 
 pyo3::create_exception!(
     _framecore,
@@ -279,6 +279,7 @@ impl FrameCore {
 #[pymethods]
 impl FrameCore {
     #[new]
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         *,
         server_ports,
@@ -288,6 +289,7 @@ impl FrameCore {
         max_pending_segments = 2048,
         max_pending_bytes = Some(8 * 1024 * 1024),
         idle_seconds = None,
+        max_total_pending_bytes = Some(64 * 1024 * 1024),
     ))]
     fn new(
         server_ports: &Bound<'_, PyAny>,
@@ -297,6 +299,7 @@ impl FrameCore {
         max_pending_segments: i64,
         max_pending_bytes: Option<i64>,
         idle_seconds: Option<f64>,
+        max_total_pending_bytes: Option<i64>,
     ) -> PyResult<Self> {
         let mut ports: Vec<u16> = Vec::new();
         for item in server_ports.try_iter()? {
@@ -337,6 +340,11 @@ impl FrameCore {
                 "max_pending_bytes must be positive or None",
             ));
         }
+        if max_total_pending_bytes.is_some_and(|limit| limit <= 0) {
+            return Err(PyValueError::new_err(
+                "max_total_pending_bytes must be positive or None",
+            ));
+        }
         if idle_seconds.is_some_and(|idle| idle.is_nan() || idle <= 0.0) {
             return Err(PyValueError::new_err(
                 "idle_seconds must be positive or None",
@@ -350,6 +358,7 @@ impl FrameCore {
             max_flows: max_flows as usize,
             max_pending_segments: max_pending_segments as usize,
             max_pending_bytes: max_pending_bytes.map(|limit| limit as usize),
+            max_total_pending_bytes: max_total_pending_bytes.map(|limit| limit as usize),
             idle_seconds,
             defer_gap_timeouts: service_clock,
         };

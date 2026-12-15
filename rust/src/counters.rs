@@ -28,6 +28,7 @@ counters!(
     tcp_gap_resets,
     gap_timeout,
     gap_capacity,
+    gap_capacity_total,
     gap_fin,
     gap_drain,
     flow_state_evictions,
@@ -46,6 +47,8 @@ counters!(
     active_flows,
     pending_segments,
     pending_bytes,
+    peak_pending_bytes,
+    peak_flow_pending_bytes,
 );
 
 pub struct Counters {
@@ -73,6 +76,10 @@ impl Counters {
 
     pub fn set(&self, counter: C, value: u64) {
         self.values[counter as usize].store(value, Ordering::Relaxed);
+    }
+
+    pub fn raise(&self, counter: C, value: u64) {
+        self.values[counter as usize].fetch_max(value, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
