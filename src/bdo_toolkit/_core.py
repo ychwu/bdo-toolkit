@@ -12,8 +12,9 @@ The environment variable ``BDO_TOOLKIT_CORE`` is read once, at selection:
 ``rust`` makes a missing extension an error. Unset or empty selects the
 compiled core when it is installed.
 
-Raw replay and the Raw live session run on the selected core. Every other
-session uses the Python reassembler and framer whatever is selected.
+The live sessions and replays of Raw, XP and Agris run on the selected core.
+Every other session uses the Python reassembler and framer whatever is
+selected.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from types import ModuleType
 from typing import Literal, Optional
 
 # Must equal ``_framecore.INTERFACE_VERSION``.
-INTERFACE_VERSION = 2
+INTERFACE_VERSION = 3
 
 _EXTENSION = "bdo_toolkit._framecore"
 CORE_ENVIRONMENT_VARIABLE = "BDO_TOOLKIT_CORE"

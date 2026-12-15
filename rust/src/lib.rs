@@ -23,7 +23,7 @@ use parse::{Parsed, PortSet};
 use reassembly::{FlowManager, Limits};
 
 /// Bumped whenever a record field, argument or meaning changes.
-const INTERFACE_VERSION: u32 = 2;
+const INTERFACE_VERSION: u32 = 3;
 
 pyo3::create_exception!(
     _framecore,
@@ -44,6 +44,7 @@ struct Frame {
     length: u16,
     message: Py<PyBytes>,
     standalone: bool,
+    frames_seen: u64,
 }
 
 #[pyclass(frozen, get_all, module = "bdo_toolkit._framecore")]
@@ -63,17 +64,20 @@ struct Gap {
     resume_sequence: i64,
     lost_bytes: i64,
     cause: &'static str,
+    frames_seen: u64,
 }
 
 #[pyclass(frozen, get_all, module = "bdo_toolkit._framecore")]
 struct Evicted {
     generation: u64,
+    frames_seen: u64,
 }
 
 #[pyclass(frozen, get_all, module = "bdo_toolkit._framecore")]
 struct FlowClose {
     generation: u64,
     cause: &'static str,
+    frames_seen: u64,
 }
 
 #[pyclass(frozen, get_all, module = "bdo_toolkit._framecore")]
@@ -92,6 +96,8 @@ struct Inner {
     wanted: OpcodeSet,
     hints: OpcodeSet,
     service_clock: bool,
+    /// Latest timestamp of any TCP segment from a server port.
+    latest_segment: Option<f64>,
     out: Output,
     failed: bool,
 }
@@ -120,6 +126,10 @@ impl Inner {
                     counters,
                 };
                 self.manager.process(&segment, timestamp, &mut env);
+                self.latest_segment = Some(match self.latest_segment {
+                    Some(latest) if latest >= timestamp => latest,
+                    _ => timestamp,
+                });
             }
         }
     }
@@ -160,6 +170,7 @@ fn records_to_python<'py>(py: Python<'py>, out: Output) -> PyResult<Bound<'py, P
                 start,
                 length,
                 standalone,
+                frames_seen,
             } => {
                 let message = &out.arena[start..start + length];
                 Py::new(
@@ -174,6 +185,7 @@ fn records_to_python<'py>(py: Python<'py>, out: Output) -> PyResult<Bound<'py, P
                         length: length as u16,
                         message: PyBytes::new(py, message).unbind(),
                         standalone,
+                        frames_seen,
                     },
                 )?
                 .into_any()
@@ -204,6 +216,7 @@ fn records_to_python<'py>(py: Python<'py>, out: Output) -> PyResult<Bound<'py, P
                 resume_sequence,
                 lost_bytes,
                 cause,
+                frames_seen,
             } => Py::new(
                 py,
                 Gap {
@@ -211,13 +224,34 @@ fn records_to_python<'py>(py: Python<'py>, out: Output) -> PyResult<Bound<'py, P
                     resume_sequence,
                     lost_bytes,
                     cause,
+                    frames_seen,
                 },
             )?
             .into_any(),
-            Record::Evicted { generation } => Py::new(py, Evicted { generation })?.into_any(),
-            Record::FlowClose { generation, cause } => {
-                Py::new(py, FlowClose { generation, cause })?.into_any()
-            }
+            Record::Evicted {
+                generation,
+                frames_seen,
+            } => Py::new(
+                py,
+                Evicted {
+                    generation,
+                    frames_seen,
+                },
+            )?
+            .into_any(),
+            Record::FlowClose {
+                generation,
+                cause,
+                frames_seen,
+            } => Py::new(
+                py,
+                FlowClose {
+                    generation,
+                    cause,
+                    frames_seen,
+                },
+            )?
+            .into_any(),
             Record::Rejected {
                 reason,
                 timestamp,
@@ -369,6 +403,7 @@ impl FrameCore {
                 wanted: OpcodeSet::none(),
                 hints,
                 service_clock,
+                latest_segment: None,
                 out: Output::default(),
                 failed: false,
             }),
@@ -473,6 +508,17 @@ impl FrameCore {
             std::mem::take(&mut inner.out)
         })?;
         records_to_python(py, out)
+    }
+
+    /// `(frames, clock)`: frames found so far, wanted or not, and the latest
+    /// timestamp of any TCP segment from a server port.
+    fn progress(&self) -> PyResult<(u64, Option<f64>)> {
+        self.run(|inner, counters| (counters.get(C::frames), inner.latest_segment))
+    }
+
+    /// The earliest time at which `service` has something to do, or `None`.
+    fn next_deadline(&self) -> PyResult<Option<f64>> {
+        self.run(|inner, _| inner.manager.next_deadline())
     }
 
     /// A snapshot of every counter. Never waits on a running call.

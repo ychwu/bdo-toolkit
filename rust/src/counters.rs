@@ -82,6 +82,10 @@ impl Counters {
         self.values[counter as usize].fetch_max(value, Ordering::Relaxed);
     }
 
+    pub fn get(&self, counter: C) -> u64 {
+        self.values[counter as usize].load(Ordering::Relaxed)
+    }
+
     pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
         NAMES
             .iter()

@@ -58,6 +58,8 @@ pub enum Record {
         start: usize,
         length: usize,
         standalone: bool,
+        /// Frames found so far, wanted or not, this one included.
+        frames_seen: u64,
     },
     FlowStart {
         generation: u64,
@@ -73,13 +75,16 @@ pub enum Record {
         resume_sequence: i64,
         lost_bytes: i64,
         cause: &'static str,
+        frames_seen: u64,
     },
     Evicted {
         generation: u64,
+        frames_seen: u64,
     },
     FlowClose {
         generation: u64,
         cause: &'static str,
+        frames_seen: u64,
     },
     Rejected {
         reason: &'static str,
@@ -296,6 +301,7 @@ impl Framer {
                     start,
                     length: message_length,
                     standalone,
+                    frames_seen: env.counters.get(C::frames),
                 });
             } else {
                 env.counters.inc(C::frames_unwanted);

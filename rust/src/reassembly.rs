@@ -445,6 +445,30 @@ impl FlowState {
         }
     }
 
+    /// When `service_gaps` next has something to do, on the owner's clock.
+    fn next_deadline(&self) -> Option<f64> {
+        if !self.unanchored.is_empty() {
+            return self
+                .unanchored_started_at
+                .map(|started| started + INITIAL_REORDER_GRACE_SECONDS);
+        }
+        if !self.pending.is_empty() {
+            return self
+                .gap_started_at
+                .map(|started| started + GAP_RESET_SECONDS);
+        }
+        // A FIN ahead of the received bytes: its timer starts at the FIN.
+        let (Some(fin), Some(next)) = (self.fin_sequence, self.next_sequence) else {
+            return None;
+        };
+        if next >= unwrap_sequence(fin, next) {
+            return None;
+        }
+        self.gap_started_at
+            .or(self.fin_observed_at)
+            .map(|started| started + GAP_RESET_SECONDS)
+    }
+
     fn record_gap(&mut self, resume: i64, cause: &'static str, env: &mut Env) {
         let lost = resume - self.next_sequence.unwrap_or(resume);
         self.framer.reset(env.counters);
@@ -463,6 +487,7 @@ impl FlowState {
             resume_sequence: resume,
             lost_bytes: lost,
             cause,
+            frames_seen: env.counters.get(C::frames),
         });
     }
 
@@ -575,6 +600,7 @@ impl FlowManager {
         env.out.records.push(Record::FlowClose {
             generation: state.generation,
             cause,
+            frames_seen: env.counters.get(C::frames),
         });
     }
 
@@ -600,7 +626,10 @@ impl FlowManager {
         if known.is_none() && self.flows.len() >= self.limits.max_flows {
             let generation = self.flows[0].1.generation;
             env.counters.inc(C::flow_state_evictions);
-            env.out.records.push(Record::Evicted { generation });
+            env.out.records.push(Record::Evicted {
+                generation,
+                frames_seen: env.counters.get(C::frames),
+            });
             self.close(0, "evicted", env);
         }
 
@@ -714,6 +743,22 @@ impl FlowManager {
                 self.close(holder, "fin", env);
             }
         }
+    }
+
+    /// The earliest time at which `service` would do anything.
+    pub fn next_deadline(&self) -> Option<f64> {
+        let idle = self.limits.idle_seconds;
+        self.flows
+            .iter()
+            .flat_map(|(_, state)| {
+                let expiry = match (idle, state.last_activity_at) {
+                    (Some(idle), Some(last)) => Some(last + idle),
+                    _ => None,
+                };
+                [state.next_deadline(), expiry]
+            })
+            .flatten()
+            .reduce(f64::min)
     }
 
     /// Advance timers on the owner's clock ("service" clock only).
