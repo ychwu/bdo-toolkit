@@ -6,6 +6,37 @@ All notable released changes to `bdo-toolkit` are documented here.
 
 No unreleased changes yet.
 
+## 1.2.2 - 2026-12-14
+
+This patch improves inventory recovery and makes calibration and Solare capture more responsive.
+
+### Changed
+
+- Item-state objects report their documented home, `bdo_toolkit.item_state`.
+  The public names `ItemStateSnapshot`, `analyze_item_state_pcap` and
+  `format_item_state` also appear in introspection. Legacy imports and
+  existing pickles still load. Pickles written by this version require
+  `1.2.2` or later.
+
+### Removed
+
+- **Character replay compatibility:** Character loading now uses an explicit
+  `character_profile=` override, the opcode profile's `characters` section,
+  or its legacy `.characters.json` sidecar. For older captures that relied
+  on the bundled runtime layout, run `character-calibrate` to supply a
+  layout. Without one, the roster is reported as unavailable and inventory
+  and storage still decode.
+
+### Fixed
+
+- Keep known inventory bags and wallet balances readable when an unfamiliar
+  container appears. Ship inventory is recognized and unfamiliar containers
+  remain unclassified.
+- Keep item calibration responsive when the watched item appears deep in a
+  large message. Calibration accepts the same storage layouts.
+- Speed up Solare live capture and replay before synchronization, especially
+  on busy streams without leaderboard traffic. Decoding results are unchanged.
+
 ## 1.2.1 - 2026-12-09
 
 This patch restores inventory classification on character load.
