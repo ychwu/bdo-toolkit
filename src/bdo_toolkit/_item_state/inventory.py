@@ -27,9 +27,11 @@ from ._records import (
     _event_flow_generation_key,
     _event_frame_key,
     _frame_key,
+    _frame_flow_generation_key,
     _snapshot_item,
     _spec_candidates_by_opcode,
 )
+from .character_profile import CharacterLayoutProfile
 from .models import (
     InventoryHydrationDiagnostics,
     InventorySnapshotSummary,
@@ -324,10 +326,50 @@ def _frame_has_zero_context(frame: BDOFrame, spec: EventSpec) -> bool:
     )
 
 
+def _empty_inside_character_load(
+    frames: tuple[BDOFrame, ...],
+    profile: CharacterLayoutProfile,
+    start: float,
+    populated: _HydrationAnchor,
+    empty: _HydrationAnchor,
+) -> bool:
+    """Require a single equipment-to-roster sequence bracketing the empty bag."""
+    equipment = profile.tables.get("active")
+    roster = profile.tables.get("roster")
+    if equipment is None or roster is None:
+        return False
+    flow = _anchor_flow_generation_key(empty)
+    markers = [
+        frame for frame in frames
+        if frame.opcode in (equipment.opcode, roster.opcode)
+        and _frame_flow_generation_key(frame) == flow
+        and start <= frame.context.timestamp <= start + 30
+    ]
+    if len(markers) != 2 or empty.frame_key.stream_sequence is None:
+        return False
+    gear, owners = markers
+    if (
+        gear.opcode != equipment.opcode or owners.opcode != roster.opcode
+        or gear.stream_sequence is None or owners.stream_sequence is None
+        or populated.frame_key.stream_sequence is None
+        or not (
+            gear.stream_sequence < populated.frame_key.stream_sequence
+            < empty.frame_key.stream_sequence < owners.stream_sequence
+        )
+    ):
+        return False
+    try:
+        return bool(equipment.rows(gear.message) and roster.rows(owners.message))
+    except ValueError:
+        return False
+
+
 def _latest_inventory_generation(
     frames: tuple[BDOFrame, ...],
     events: tuple[BDOEvent, ...],
     specs: Iterable[EventSpec],
+    *,
+    character_profile: CharacterLayoutProfile | None = None,
 ) -> _InventoryGeneration:
     """Select the latest inventory burst, including proven count-zero wrappers."""
     specs_by_opcode = _spec_candidates_by_opcode(specs)
@@ -390,6 +432,22 @@ def _latest_inventory_generation(
             generation_keys.append(generation_key)
         previous_timestamp = timestamp
         previous_generation_key = generation_key
+
+    # A single delayed empty wrapper can still belong to the populated
+    # login. Never merge a new connection or a second populated burst.
+    if (
+        character_profile is not None
+        and len(generation_starts) >= 2
+        and generation_keys[-2] == generation_keys[-1]
+        and ordered[-2].timestamp < generation_starts[-1]
+        and ordered[-1].frame_key not in event_frame_keys
+        and ordered[-2].frame_key in event_frame_keys
+        and _empty_inside_character_load(
+            frames, character_profile, generation_starts[-2], ordered[-2], ordered[-1]
+        )
+    ):
+        generation_starts.pop()
+        generation_keys.pop()
 
     latest_start = generation_starts[-1]
     latest_key = generation_keys[-1]

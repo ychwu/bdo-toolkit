@@ -6,6 +6,18 @@ All notable released changes to `bdo-toolkit` are documented here.
 
 No unreleased changes yet.
 
+## 1.2.3 - 2026-12-17
+
+This patch restores equipment calibration and preserves inventory on character load.
+
+### Fixed
+
+- Discover the equipment slot count from the login packet so character
+  calibration can recover equipment after the slot count changes.
+- Preserve populated bags and wallet balances when a delayed empty bag
+  arrives within the same character load, as verified by equipment and
+  roster records.
+
 ## 1.2.2 - 2026-12-14
 
 This patch improves inventory recovery and makes calibration and Solare capture more responsive.

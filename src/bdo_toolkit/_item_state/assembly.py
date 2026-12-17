@@ -252,6 +252,7 @@ class _CharacterStateAccumulator:
             frames,
             inventory_events,
             self.inventory_specs,
+            character_profile=self.character_profile,
         )
         inventory_events = inventory_generation.events
         inventory_anchors = inventory_generation.anchors

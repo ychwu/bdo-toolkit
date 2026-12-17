@@ -1031,6 +1031,37 @@ def test_empty_inventory_hydration_is_not_confused_with_no_observation():
     assert "INVENTORY SNAPSHOT\n  NOT DETECTED" not in format_character_state(state)
 
 
+@pytest.mark.parametrize("gear_sequence, roster_sequence, expected", [
+    (200, 500, 2),  # One load spans both inventory bursts.
+    (350, 500, 0),  # New equipment after the populated burst.
+    (200, 350, 0),  # Roster already arrived before the empty wrapper.
+])
+def test_delayed_empty_bag_requires_same_login_evidence(gear_sequence, roster_sequence, expected):
+    from bdo_toolkit._item_state.character_profile import NOVEMBER
+
+    def marker(family, sequence):
+        table = NOVEMBER.tables[family]
+        message = bytearray(table.header + (table.fixed_count or 1) * table.stride)
+        message[:2] = len(message).to_bytes(2, "little")
+        message[3:5] = table.opcode.to_bytes(2, "little")
+        if table.count_offset is not None:
+            message[table.count_offset:table.count_offset + 2] = (1).to_bytes(2, "little")
+        return replace(_empty_inventory_frame(timestamp=sequence / 100, sequence=sequence),
+                       message=bytes(message))
+
+    frames = (
+        marker("active", gear_sequence),
+        _empty_inventory_frame(timestamp=4.0, sequence=400),
+        marker("roster", roster_sequence),
+    )
+    events = (_state_inventory_anchor(sequence=100),
+              _state_inventory_anchor(timestamp=1.9, sequence=300))
+    selected = inventory_module._latest_inventory_generation(
+        frames, events, (_inventory_snapshot_spec(),), character_profile=NOVEMBER,
+    )
+    assert len(selected.events) == expected
+
+
 def test_latest_empty_inventory_generation_clears_earlier_items():
     accumulator = _CharacterStateAccumulator(
         profile_source="test",
