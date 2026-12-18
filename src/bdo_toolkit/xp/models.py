@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from .._core import CoreName
 from ..events import Flow
 
 
@@ -70,6 +71,8 @@ class XPCaptureHealth:
     pcap_interface_dropped: int | None = None
     capture_buffer_bytes: int | None = None
     cleanup_incomplete: bool = False
+    # Which packet-to-frame core produced these counts: "rust" or "python".
+    core: CoreName = "python"
 
     @property
     def capture_is_clean(self) -> bool:

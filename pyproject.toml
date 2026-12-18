@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77", "wheel", "setuptools-rust>=1.12"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -52,7 +52,15 @@ testpaths = ["tests"]
 python_version = "3.14"
 
 [tool.setuptools.package-data]
-bdo_toolkit = ["py.typed"]
+bdo_toolkit = ["py.typed", "*.pyi"]
+
+# The compiled frame core. Optional: without a Rust toolchain the build
+# succeeds as plain Python and bdo_toolkit._core reports the "python" core.
+[[tool.setuptools-rust.ext-modules]]
+target = "bdo_toolkit._framecore"
+path = "rust/Cargo.toml"
+binding = "PyO3"
+optional = true
 
 [tool.setuptools.dynamic]
 version = { attr = "bdo_toolkit._version.__version__" }

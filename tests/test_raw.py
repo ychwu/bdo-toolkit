@@ -2,9 +2,9 @@
 import pytest
 
 import bdo_toolkit
-from bdo_toolkit._protocol import BDOFrame, FlowKey, PacketContext
 from bdo_toolkit.raw import DEFAULT_RAW_EVENT_QUEUE_SIZE, LiveRawSession, replay_raw
 from bdo_toolkit import _tracked_capture as module
+from bdo_toolkit._captured_packets import CapturedPacket
 from bdo_toolkit import CaptureIntegrityError, LiveCaptureOptions
 from bdo_toolkit._capture_runtime import CaptureStats
 from test_agris_session import FakeCapture, wait_stopped
@@ -109,24 +109,29 @@ def test_missing_file_is_reported(tmp_path):
         list(replay_raw(tmp_path / "absent.pcap"))
 
 
-def live_frame(raw, index, at):
-    flow = FlowKey(SERVER[0], SERVER[1], CLIENT[0], CLIENT[1])
-    return BDOFrame(index, raw, PacketContext(at, flow, flow_generation=1), 1000 + index)
+def sniffed_packet(raw, index, at):
+    """One whole message as the capture delivers it: the bytes of one packet."""
+    from scapy.all import Ether, IP, TCP, Raw
+
+    seq = ISN + 1 + sum(len(m) for m in MESSAGES[:index])
+    built = (Ether() / IP(src=SERVER[0], dst=CLIENT[0])
+             / TCP(sport=SERVER[1], dport=CLIENT[1], seq=seq, flags="PA") / Raw(raw))
+    return CapturedPacket(1, at, bytes(built))
 
 
 @pytest.fixture
 def fake(monkeypatch):
+    # Real packets through the real handler, so the same test covers both cores.
     class Capture(FakeCapture):
         def start(self):
             self.running = True
             for index, raw in enumerate(MESSAGES):
                 try:
-                    self.callback(live_frame(raw, index, 1.0 + index))
+                    self.callback(sniffed_packet(raw, index, 1.0 + index))
                 except BaseException as exc:
                     self.error = exc
                     break
     monkeypatch.setattr(module, "LivePacketCapture", lambda **kwargs: Capture(**kwargs))
-    monkeypatch.setattr(module, "make_packet_handler", lambda manager: manager.observe)
 
 
 def test_live_session_streams_messages(fake):

@@ -1,16 +1,13 @@
 """One numeric decoder/accounting owner for live capture and replay."""
 import math
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import replace
 from statistics import median_low
 from typing import NoReturn
 
-from .._capture_backend import validate_server_ports
-from .._framing import FrameCollectorScanner
 from .._profile_runtime import validate_runtime_profile
 from .._protocol import BDOFrame, FlowKey
-from .._reassembly import FlowManager
 from ..events import Flow
 from ..profiles import OpcodeProfile, ProfileError, XPProfileLayout
 from .models import XPReading, XPStatus, XPTrackingError
@@ -39,6 +36,11 @@ class XPTracker:
         self._cold_alternative: XPReading | None = None
         self._gains: deque[int] = deque(maxlen=8)
         self._intervals: deque[float] = deque(maxlen=8)
+
+    @property
+    def connection(self) -> tuple[FlowKey, int] | None:
+        """The flow and generation the readings come from, once bound."""
+        return self._bound
 
     def snapshot(self) -> XPStatus:
         return XPStatus("invalid" if self.reason else "tracking" if self.reading else "waiting",
@@ -158,31 +160,3 @@ class XPTracker:
     def close_flow(self, flow: FlowKey) -> None:
         if self._bound is not None and self._bound[0] == flow:
             self.invalidate("XP connection closed; restart after reconnect or character switch")
-
-
-class XPFlowManager(FlowManager):
-    def __init__(self, tracker: XPTracker, ports: Iterable[int], *, live: bool = False):
-        self.tracker = tracker
-        self.finishing = False
-        self.evictions = 0
-        super().__init__(server_ports=validate_server_ports(ports),
-                         scanner_factory=lambda: FrameCollectorScanner(tracker.observe),
-                         track_flow_generations=True, max_flows=64, max_pending_segments=2048,
-                         max_pending_bytes=8 * 1024 * 1024, defer_gap_timeouts=live,
-                         on_flow_reset=lambda *args: tracker.invalidate("TCP gap detected; XP total is incomplete"),
-                         on_flow_close=self._closed, on_flow_eviction=self._evicted)
-
-    def _closed(self, flow: FlowKey) -> None:
-        if not self.finishing:
-            self.tracker.close_flow(flow)
-
-    def _evicted(self) -> None:
-        self.evictions += 1
-        self.tracker.invalidate("Capture flow limit reached; XP total is incomplete")
-
-    def finish(self) -> None:
-        self.finishing = True
-        try:
-            super().finish()
-        finally:
-            self.finishing = False

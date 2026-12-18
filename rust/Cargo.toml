@@ -1,0 +1,22 @@
+[package]
+name = "bdo-toolkit-framecore"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+description = "Passive packet-to-frame core for bdo-toolkit: header parsing, TCP reassembly, framing, dispatch."
+
+[lib]
+name = "_framecore"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py314"] }
+
+[profile.release]
+# Unwinding is required: a panic is caught at the boundary and raised as CoreError.
+panic = "unwind"
+opt-level = 3
+lto = "thin"
+codegen-units = 1

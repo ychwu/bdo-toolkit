@@ -1,0 +1,515 @@
+"""One framed packet stream shared by several feature modules (private).
+
+``FrameHub`` owns reassembly and framing on the process's core and hands each
+whole frame to the modules that asked for its opcode. It has no thread and no
+adapter: a replay drives it from a file, a live owner from its decode thread.
+
+Two ways to run it:
+
+- ``isolate=False``, one module, for a standalone session or replay. Whatever
+  the module raises reaches the caller, so the session fails closed.
+- ``isolate=True``, for a shared hub. A module that raises is marked failed
+  and fed no more; the others continue. A packet the core refuses is counted
+  and the lost bytes appear as an ordinary gap.
+
+Nothing here is thread-safe except ``ModuleReader``. ``CaptureHub`` runs
+attach and detach on the decode thread, between packets.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from threading import Condition
+from typing import Any, Literal
+
+from ._frame_sources import FrameSource, open_frame_source
+from ._observation_session import CALLER_WAIT_SECONDS
+from ._protocol import BDOFrame, FlowKey
+
+type Connection = tuple[FlowKey, int]
+type ModuleState = Literal["waiting", "tracking", "interrupted", "failed"]
+type BreakCause = Literal[
+    "tcp_gap", "flow_evicted", "connection_closed", "packet_loss", "reader_overflow", "rejected"
+]
+
+
+class HubModule:
+    """What a feature implements to receive frames. Every method is optional.
+
+    All calls come from the one thread that drives the hub, in stream order.
+    A flow is identified by its addresses and ``generation``, which is unique
+    per connection lifetime.
+    """
+
+    name = "module"
+    # A module serves one attachment; set by the hub.
+    used = False
+
+    def opcodes(self) -> frozenset[int] | None:
+        """The opcodes to receive; ``None`` for every frame."""
+        return None
+
+    def attached(self, hub: FrameHub, flows: Mapping[int, FlowKey]) -> None:
+        """Attached; ``flows`` are the connections already open."""
+
+    def on_flow_start(self, flow: FlowKey, generation: int) -> None: ...
+
+    def on_frame(self, frame: BDOFrame) -> None: ...
+
+    def on_gap(self, flow: FlowKey, generation: int) -> None:
+        """Bytes of this connection were lost; framing restarts after them."""
+
+    def on_evicted(self, flow: FlowKey, generation: int) -> None:
+        """The flow limit drops this connection; its close follows."""
+
+    def on_flow_close(self, flow: FlowKey, generation: int, cause: str) -> None:
+        """``cause`` is fin, rst, reopened, idle, evicted or finish (end of input)."""
+
+    def on_loss(self, reason: str) -> None:
+        """Packets were lost before framing; no connection can be named."""
+
+    def on_tick(self, now: float) -> None:
+        """After every packet, and on the owner's clock while idle."""
+
+    def next_tick(self) -> float | None:
+        """When the module needs a tick even if no packet arrives."""
+        return None
+
+    def refresh_status(self) -> None:
+        """Publish status for other threads, after a packet that touched it."""
+
+    def failed(self, error: Exception) -> None:
+        """The hub stopped feeding this module because it raised ``error``.
+
+        Must not raise itself.
+        """
+
+    def ended(self, error: BaseException | None) -> None:
+        """Detached, or the capture is over; ``error`` is what ended it."""
+
+
+class ModuleSlot:
+    """One attached module."""
+
+    def __init__(self, module: HubModule, isolate: bool) -> None:
+        self.module = module
+        self.opcodes = module.opcodes()
+        self.error: Exception | None = None
+        self.attached = True
+        self._isolate = isolate
+
+    def call(self, action: Callable[..., None], *args: Any) -> bool:
+        """Run one module call; False when it just failed."""
+        if not self._isolate:
+            action(*args)
+            return True
+        try:
+            action(*args)
+        except Exception as exc:
+            self.error = exc
+            self.module.failed(exc)
+            return False
+        return True
+
+
+class FrameHub:
+    """Frames one capture and dispatches it; see the module docstring."""
+
+    def __init__(self, ports: Iterable[int], *, live: bool = False, isolate: bool = False,
+                 idle_seconds: float | None = None) -> None:
+        self._source: FrameSource = open_frame_source(ports, live=live, idle_seconds=idle_seconds)
+        self.core = self._source.core
+        self.server_ports = self._source.server_ports
+        # Frames found, wanted or not, up to the record being dispatched.
+        self.messages = 0
+        self.tcp_gap_resets = 0
+        self.evictions = 0
+        self.rejected = 0
+        # The latest packet time, or the owner's clock when that is later.
+        self.clock = 0.0
+        # When the record being dispatched was seen: its packet's capture
+        # time, or the owner's clock for a timer that ran without a packet.
+        self.observed_at = 0.0
+        self._live = live
+        self._isolate = isolate
+        self._flows: dict[int, FlowKey] = {}
+        self._slots: tuple[ModuleSlot, ...] = ()
+        self._by_opcode: dict[int, tuple[ModuleSlot, ...]] = {}
+        self._everything: tuple[ModuleSlot, ...] = ()
+        self._source.set_wanted(())
+
+    # Membership -----------------------------------------------------------
+
+    def attach(self, module: HubModule) -> ModuleSlot:
+        """Start feeding ``module`` from the next packet on."""
+        if module.used:
+            raise ValueError(f"the {module.name} module was attached before; create a new one")
+        slot = ModuleSlot(module, self._isolate)
+        module.used = True
+        self._slots += (slot,)
+        self._rebuild()
+        self._run(slot, module.attached, self, dict(self._flows))
+        self._run(slot, module.refresh_status)
+        return slot
+
+    def detach(self, slot: ModuleSlot) -> None:
+        """Stop feeding a module. Harmless when it already stopped."""
+        slot.attached = False
+        if slot in self._slots:
+            self._slots = tuple(other for other in self._slots if other is not slot)
+            self._rebuild()
+            if slot.error is None:
+                slot.call(slot.module.ended, None)
+
+    def remove(self, module: HubModule) -> None:
+        """Detach by module; harmless when it is not attached."""
+        for slot in self._slots:
+            if slot.module is module:
+                self.detach(slot)
+
+    def close(self, error: BaseException | None) -> None:
+        """The capture is over; tell every module still attached."""
+        slots, self._slots = self._slots, ()
+        self._rebuild()
+        for slot in slots:
+            slot.attached = False
+            slot.call(slot.module.ended, error)
+
+    def _rebuild(self) -> None:
+        everything = tuple(slot for slot in self._slots if slot.opcodes is None)
+        wanted: set[int] = set()
+        for slot in self._slots:
+            wanted.update(slot.opcodes or ())
+        self._by_opcode = {
+            opcode: tuple(slot for slot in self._slots if slot.opcodes is None or opcode in slot.opcodes)
+            for opcode in wanted
+        }
+        self._everything = everything
+        # Framing never depends on this set; it only saves copies.
+        self._source.set_wanted(None if everything else wanted)
+
+    def _run(self, slot: ModuleSlot, action: Callable[..., None], *args: Any) -> None:
+        if slot.attached and not slot.call(action, *args):
+            self.detach(slot)
+
+    # Input ----------------------------------------------------------------
+
+    def feed(self, link_type: int, timestamp: float, data: bytes) -> None:
+        """One captured packet."""
+        source = self._source
+        if timestamp > self.observed_at:
+            self.observed_at = timestamp
+        records = source.feed(link_type, timestamp, data)
+        if records:
+            self._dispatch(records, link_type, data)
+        if self._live:
+            # A live gap otherwise expires only when the owner finds the wire
+            # quiet, which never happens under steady traffic. Packets arrive
+            # in capture order, so this packet's own capture time proves the
+            # deadline passed on the wire; a backlog read late proves nothing
+            # more than that.
+            due = source.next_deadline()
+            if due is not None and due <= timestamp:
+                self._dispatch(source.service(timestamp))
+        self._advance()
+
+    def service_gaps(self, now: float) -> int:
+        """Expire gaps on the owner's clock; live owners only."""
+        before = self.tcp_gap_resets
+        self.clock = max(self.clock, now)
+        self.observed_at = max(self.observed_at, now)
+        self._dispatch(self._source.service(now))
+        self._advance()
+        return self.tcp_gap_resets - before
+
+    def tick(self, now: float | None = None) -> None:
+        """Give every module the time; then let them publish their status."""
+        if now is not None:
+            self.clock = max(self.clock, now)
+        for slot in self._slots:
+            self._run(slot, slot.module.on_tick, self.clock)
+            self._run(slot, slot.module.refresh_status)
+
+    def lost_packets(self, reason: str) -> None:
+        """Packets were lost before they could be fed."""
+        self._notify("on_loss", reason)
+        for slot in self._slots:
+            self._run(slot, slot.module.refresh_status)
+
+    def finish(self) -> None:
+        """End of input: drain every connection."""
+        self._dispatch(self._source.finish())
+        self._advance()
+        self.tick()
+
+    def next_deadline(self) -> float | None:
+        """When ``service_gaps`` and ``tick`` are next needed without traffic."""
+        due = [self._source.next_deadline()]
+        for slot in self._slots:
+            self._run(slot, lambda module: due.append(module.next_tick()), slot.module)
+        return min((moment for moment in due if moment is not None), default=None)
+
+    def _advance(self) -> None:
+        self.messages, latest = self._source.progress()
+        if latest is not None and latest > self.clock:
+            self.clock = latest
+
+    def _dispatch(self, records: list[Any], link_type: int = 1, data: bytes = b"") -> None:
+        source, flows = self._source, self._flows
+        frame_type = source.frame
+        for record in records:
+            kind = type(record)
+            if kind is frame_type:
+                self.messages = record.frames_seen
+                targets = self._by_opcode.get(record.opcode, self._everything)
+                if targets:
+                    frame = source.to_frame(record, flows[record.generation])
+                    for slot in targets:
+                        self._run(slot, slot.module.on_frame, frame)
+            elif kind is source.flow_start:
+                flow = FlowKey(record.source_ip, record.source_port,
+                               record.destination_ip, record.destination_port)
+                flows[record.generation] = flow
+                self._notify("on_flow_start", flow, record.generation)
+            elif kind is source.gap:
+                self.messages = record.frames_seen
+                self.tcp_gap_resets += 1
+                self._notify("on_gap", flows[record.generation], record.generation)
+            elif kind is source.evicted:
+                self.messages = record.frames_seen
+                self.evictions += 1
+                self._notify("on_evicted", flows[record.generation], record.generation)
+            elif kind is source.flow_close:
+                self.messages = record.frames_seen
+                flow = flows.pop(record.generation)
+                self._notify("on_flow_close", flow, record.generation, record.cause)
+            elif kind is source.rejected:
+                if not self._isolate:
+                    raise source.rejection(record, link_type, data)
+                self.rejected += 1
+
+    def _notify(self, method: str, *args: Any) -> None:
+        for slot in self._slots:
+            self._run(slot, getattr(slot.module, method), *args)
+
+
+# Modules on a shared hub ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ModuleInterrupted:
+    """The module's data has a break; nothing is carried across it.
+
+    ``previous`` is the module's own last status before the break, so the
+    interrupted stretch stays readable as a result of its own.
+    """
+
+    module: str
+    cause: BreakCause
+    reason: str
+    observed_at: float
+    previous: Any = None
+
+
+@dataclass(frozen=True)
+class ModuleResumed:
+    """The module found a reliable starting point again; its data follows.
+
+    ``connection_changed`` means the game connection is not the one from
+    before the break, so the character may differ too. ``withheld`` counts
+    the messages dropped while the reader was behind (Raw only).
+    """
+
+    module: str
+    cause: BreakCause
+    observed_at: float
+    connection_changed: bool = False
+    withheld: int = 0
+
+
+@dataclass(frozen=True)
+class ModuleStatus:
+    """Whether a module's data can be trusted now and, if not, why."""
+
+    state: ModuleState
+    reason: str | None = None
+    # The feature's own current status, and its last one before the latest break.
+    detail: Any = None
+    previous: Any = None
+
+
+class ModuleReader[R]:
+    """A module's own bounded queue to its one consumer, on any thread.
+
+    A full queue does not stop the capture: ``put`` refuses, the module
+    reports an interruption, and the queue takes readings again once the
+    consumer has worked off half of it. Break notices are always accepted and
+    do not count against the bound; without readings there are at most two.
+    """
+
+    def __init__(self, limit: int) -> None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("queue_size must be a positive integer")
+        self._limit = limit
+        self._items: deque[R | ModuleInterrupted | ModuleResumed] = deque()
+        self._readings = 0  # How many of the items are readings.
+        self._changed = Condition()
+        self._full = self._closed = False
+        self._error: BaseException | None = None
+        self.overflows = 0
+
+    def put(self, item: R) -> bool:
+        with self._changed:
+            if self._readings >= self._limit:
+                self._full = True
+                self.overflows += 1
+                return False
+            self._readings += 1
+            self._items.append(item)
+            self._changed.notify()
+            return True
+
+    def notice(self, item: ModuleInterrupted | ModuleResumed) -> None:
+        with self._changed:
+            self._items.append(item)
+            self._changed.notify()
+
+    def ready(self) -> bool:
+        """False while the consumer still has to catch up after a refusal."""
+        if self._full and self._readings <= self._limit // 2:
+            self._full = False
+        return not self._full
+
+    def close(self, error: BaseException | None = None) -> None:
+        """No more items. ``error`` is raised after the queued ones."""
+        with self._changed:
+            if not self._closed:
+                self._closed, self._error = True, error
+            self._changed.notify_all()
+
+    @property
+    def closed(self) -> bool:
+        """Closed and read to the end."""
+        with self._changed:
+            return self._closed and not self._items
+
+    def poll(self, timeout: float | None = None) -> R | ModuleInterrupted | ModuleResumed | None:
+        """The next item; ``None`` after ``timeout`` or at the end."""
+        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                                    or not math.isfinite(timeout) or timeout < 0):
+            raise ValueError("timeout must be finite and nonnegative")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._changed:
+            while not self._items:
+                if self._closed:
+                    if self._error is not None:
+                        raise self._error
+                    return None
+                remaining = CALLER_WAIT_SECONDS if deadline is None else deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._changed.wait(min(remaining, CALLER_WAIT_SECONDS))
+            item = self._items.popleft()
+            if not isinstance(item, (ModuleInterrupted, ModuleResumed)):
+                self._readings -= 1
+            return item
+
+
+class SharedModule[R](HubModule):
+    """A module that recovers by itself; the base of the three features.
+
+    Subclasses decode frames, call ``publish`` for each reading and
+    ``interrupt`` at each break. ``restart`` must drop everything learned
+    before the break.
+    """
+
+    # Whether ``ModuleResumed.withheld`` is filled in.
+    counts_withheld = False
+
+    def __init__(self, name: str, queue_size: int) -> None:
+        self.name = name
+        self.reader: ModuleReader[R] = ModuleReader(queue_size)
+        self._hub: FrameHub | None = None
+        self._state: ModuleState = "waiting"
+        self._reason: str | None = None
+        self._cause: BreakCause = "tcp_gap"
+        self._previous: Any = None
+        self._connection: Connection | None = None
+        self._withheld = 0
+        self._overflowed = False
+        self._status = ModuleStatus("waiting")
+
+    # For subclasses -------------------------------------------------------
+
+    def detail(self) -> Any:
+        """The feature's own current status."""
+        return None
+
+    def restart(self) -> None:
+        """Forget everything from before a break."""
+
+    @property
+    def hub(self) -> FrameHub:
+        assert self._hub is not None
+        return self._hub
+
+    def publish(self, reading: R, connection: Connection | None = None) -> None:
+        """Deliver one reading; the first one after a break resumes."""
+        if self._overflowed:
+            return
+        if self._state == "interrupted":
+            self.reader.notice(ModuleResumed(
+                self.name, self._cause, self.hub.observed_at,
+                connection_changed=connection != self._connection, withheld=self._withheld))
+            self._withheld = 0
+        self._state, self._reason = "tracking", None
+        self._connection = connection
+        if not self.reader.put(reading):
+            # Handled by settle(), once the decoder is out of this frame.
+            self._overflowed = True
+
+    def settle(self) -> None:
+        """After feeding the decoder: turn a full queue into an interruption."""
+        if self._overflowed:
+            self._overflowed = False
+            self._withheld = int(self.counts_withheld)
+            self.interrupt("reader_overflow", "the reader fell behind its queue; readings were dropped")
+
+    def interrupt(self, cause: BreakCause, reason: str, previous: Any = None) -> None:
+        """Report a break once, and start over.
+
+        ``previous`` replaces the current detail when the decoder has
+        already withdrawn it.
+        """
+        if self._state != "interrupted":
+            self._state, self._reason, self._cause = "interrupted", reason, cause
+            self._previous = self.detail() if previous is None else previous
+            self.reader.notice(ModuleInterrupted(self.name, cause, reason, self.hub.observed_at, self._previous))
+        self.restart()
+
+    # For the hub and its owner --------------------------------------------
+
+    def attached(self, hub: FrameHub, flows: Mapping[int, FlowKey]) -> None:
+        self._hub = hub
+        self.restart()
+
+    def refresh_status(self) -> None:
+        if self._state != "failed":
+            self._status = ModuleStatus(self._state, self._reason, self.detail(), self._previous)
+
+    def failed(self, error: Exception) -> None:
+        self._state, self._reason = "failed", f"{type(error).__name__}: {error}"
+        self._status = ModuleStatus(self._state, self._reason, None, self._previous)
+        self.reader.close(error)
+
+    def ended(self, error: BaseException | None) -> None:
+        self.reader.close(error)
+
+    @property
+    def status(self) -> ModuleStatus:
+        """The latest published status; safe from any thread."""
+        return self._status

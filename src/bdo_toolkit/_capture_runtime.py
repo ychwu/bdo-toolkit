@@ -21,6 +21,7 @@ from ._capture_backend import (
     import_scapy,
 )
 from ._capture_options import PacketCaptureOptions
+from ._captured_packets import captured_bytes_session, filter_on_dissection
 
 
 DEFAULT_CAPTURE_BUFFER_BYTES = 64 * 1024 * 1024
@@ -180,6 +181,9 @@ class LivePacketCapture:
     features do not acquire a dependency on Scapy's private Windows bindings.
     Integrity-sensitive classifiers can set ``require_capture_buffer=True``.
     That requirement applies only on Windows, where the Npcap buffer exists.
+
+    With ``captured_bytes=True`` the callback receives a ``CapturedPacket``
+    holding the bytes as captured instead of a dissected Scapy packet.
     """
 
     def __init__(
@@ -190,6 +194,7 @@ class LivePacketCapture:
         capture_buffer_bytes: int = DEFAULT_CAPTURE_BUFFER_BYTES,
         require_capture_buffer: bool = False,
         startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
+        captured_bytes: bool = False,
     ) -> None:
         if not isinstance(capture_options, PacketCaptureOptions):
             raise TypeError("capture_options must be a PacketCaptureOptions")
@@ -216,6 +221,7 @@ class LivePacketCapture:
         self._capture_buffer_bytes = capture_buffer_bytes
         self._require_capture_buffer = require_capture_buffer
         self._startup_timeout = float(startup_timeout)
+        self._captured_bytes = captured_bytes
 
         self._capture_ready = Event()
         self._state_lock = Lock()
@@ -408,11 +414,15 @@ class LivePacketCapture:
                     raise
 
             sniffer_options: dict[str, Any] = {
-                "lfilter": lfilter,
+                # Filtering in Python needs the headers: dissect, but only here.
+                "lfilter": (filter_on_dissection(lfilter)
+                            if self._captured_bytes and lfilter is not None else lfilter),
                 "prn": handle_packet,
                 "store": False,
                 "started_callback": self._capture_ready.set,
             }
+            if self._captured_bytes:
+                sniffer_options["session"] = captured_bytes_session()
             if capture_socket is not None:
                 # AsyncSniffer must use exactly this enlarged socket. Supplying
                 # iface/filter too would make Scapy open another default-sized

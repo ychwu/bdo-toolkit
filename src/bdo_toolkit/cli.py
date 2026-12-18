@@ -11,6 +11,7 @@ from typing import Optional
 
 from . import __version__
 from ._capture_options import LiveCaptureOptions, PacketCaptureOptions
+from ._core import active_core_summary
 from .agris import (
     AgrisBalance,
     AgrisDiscoveryOptions,
@@ -705,6 +706,7 @@ def _run_diagnose_capture(args: argparse.Namespace) -> int:
         print(json.dumps(result.to_dict(), indent=2))
     else:
         print(f"Capture discovery: {result.status}")
+        print(f"Packet core: {active_core_summary()[1]}")
         for message in result.messages:
             print(message)
         for number, proposal in enumerate(result.proposals, 1):
