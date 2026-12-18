@@ -88,6 +88,29 @@ def synthetic_login():
     return frames
 
 
+@pytest.mark.parametrize("slots", [45, 46, 47, 49])
+def test_equipment_count_derived_from_corroborated_login(slots):
+    frames = synthetic_login()
+    owner = sha256(b"anon 8").digest()[:8]
+    gear = bytearray(13 + slots * 221)
+    view = bytearray(4000)
+    view[20:28] = owner
+    for i in range(4):
+        item = (50000 + i).to_bytes(4, "little")
+        offset = 13 + i * 221
+        gear[offset:offset + 12] = item + (1).to_bytes(8, "little")
+        view[100 + i * 136:104 + i * 136] = item
+    for opcode, message in ((505, gear), (506, view)):
+        message[:2] = len(message).to_bytes(2, "little")
+        message[3:5] = opcode.to_bytes(2, "little")
+        frames.append(RawMessage(bytes(message), 1.0, frames[0].flow, 1,
+                                 len(frames), len(frames) * 65536))
+    result = _calibrate(frames, NOVEMBER, Witnesses())
+    assert result.profile.tables["active"].fixed_count == slots
+    assert result.profile.tables["portrait"].fields["owner"] == 20
+    assert "active" not in _calibrate(frames[:-1], NOVEMBER, Witnesses()).profile.tables
+
+
 def test_live_discovers_rotated_opcodes_without_reference(monkeypatch, tmp_path):
     frames = synthetic_login()
     session = SimpleNamespace(events=lambda: iter(frames), error=None)

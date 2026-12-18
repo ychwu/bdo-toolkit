@@ -328,16 +328,15 @@ def active_layouts(
     possible = roster - remote
     old = previous.tables.get("active", NOVEMBER.tables["active"])
     width = old.stride
-    count = old.fixed_count
-    if count is None:
-        return {}
     results = []
     for f in e.neighbors:
-        header = f.length - count * width
-        if not 5 <= header <= 48:
+        # The equipment header is shorter than one row. A newly added
+        # slot changes the quotient without changing the item stride.
+        count, header = divmod(f.length, width)
+        if not 5 <= header <= 48 or count < 4:
             continue
         fields = {k: old.fields[k] for k in ("item", "quantity")}
-        if (f.opcode, header) == (old.opcode, old.header):
+        if (f.opcode, header, count) == (old.opcode, old.header, old.fixed_count):
             fields.update(old.fields)
         active = CharacterTable(f.opcode, header, width, None, count, fields)
         try:
