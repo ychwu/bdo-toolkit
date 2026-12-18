@@ -339,7 +339,8 @@ def test_xp_ignores_a_gap_on_another_connection() -> None:
 def test_xp_says_the_connection_changed_after_a_reconnect(ending: int) -> None:
     wire = Wire()
     hub, module = started_xp(wire)
-    feed(hub, wire.flag(ending))
+    closing = wire.flag(ending)
+    feed(hub, closing)
     if ending != SYN:
         wire.positions[GAME] = 90_000
         feed(hub, wire.flag(SYN))
@@ -347,7 +348,9 @@ def test_xp_says_the_connection_changed_after_a_reconnect(ending: int) -> None:
     feed(hub, wire.send(xp(5)))
     interrupted, resumed, baseline = drain(module)
     assert interrupted.cause == "connection_closed" and interrupted.previous.reading.net_xp == 150
-    assert resumed.connection_changed
+    # A notice carries the time of the packet that caused it, not the one before.
+    assert interrupted.observed_at == closing.timestamp
+    assert resumed.connection_changed and resumed.observed_at == wire.at
     assert (baseline.net_xp, baseline.delta_xp) == (0, None)
 
 
@@ -635,6 +638,140 @@ def until(condition: Callable[[], Any], seconds: float = 5.0) -> None:
     while not condition():
         assert time.monotonic() < deadline, "condition not reached"
         time.sleep(0.005)
+
+
+# A loss while traffic keeps flowing -------------------------------------------
+
+
+def busy_stream(wire: Wire, spacing: float, seconds: float = 6.0) -> tuple[list[CapturedPacket], float]:
+    """A connection that loses one segment and then never pauses.
+
+    Returns the packets and the capture time of the first one after the hole.
+    """
+    # A minute ahead of the wall clock, so no idle timer can expire the gap.
+    wire.wait(60.0)
+    packets = [wire.flag(SYN), wire.send(xp(100)), wire.send(xp(110))]
+    wire.lose()
+    lost_at = wire.at + spacing
+    for step in range(round(seconds / spacing)):
+        wire.wait(spacing - 0.01)
+        packets.append(wire.send(xp(200 + step)))
+    return packets, lost_at
+
+
+@pytest.mark.parametrize("spacing", [0.2, 0.04, 0.01])
+def test_a_lost_packet_is_reported_while_traffic_keeps_flowing(spacing: float) -> None:
+    # Nobody calls service_gaps: the wire is never quiet.
+    hub = FrameHub((8884, 8885, 8889), live=True, isolate=True)
+    raw, tracker = RawModule(queue_size=10_000), XPModule(XP, queue_size=10_000)
+    hub.attach(raw)
+    hub.attach(tracker)
+    wire = Wire()
+    packets, lost_at = busy_stream(wire, spacing)
+    feed(hub, *packets)
+
+    messages, (interrupted, resumed) = split(drain(raw))
+    # Everything that was sent arrives, also what waited behind the hole.
+    assert len(messages) == len(packets) - 1 and hub.tcp_gap_resets == 1
+    assert interrupted.cause == "tcp_gap"
+    assert lost_at + 1.5 <= interrupted.observed_at <= lost_at + 1.5 + spacing + 1e-6
+    assert resumed.observed_at == interrupted.observed_at
+    readings, notices = split(drain(tracker))
+    assert [type(item) for item in notices] == [ModuleInterrupted, ModuleResumed]
+    assert notices[0].previous.reading.net_xp == 10
+    after = readings[2:]
+    assert len(after) == len(packets) - 3 and after[0].net_xp == 0
+    assert after[-1].net_xp == len(after) - 1
+    assert tracker.status.state == "tracking"
+
+
+def test_a_late_retransmission_in_a_backlog_fills_the_hole() -> None:
+    hub = FrameHub((8884, 8885, 8889), live=True, isolate=True)
+    tracker = XPModule(XP, queue_size=10_000)
+    hub.attach(tracker)
+    wire = Wire()
+    packets = [wire.flag(SYN), wire.send(xp(100))]
+    missing, position = xp(110), wire.positions[GAME]
+    wire.lose(len(missing))
+    for step in range(34):
+        wire.wait(0.03)
+        packets.append(wire.send(xp(200 + step)))
+    # 1.4 s after the hole opened; the whole backlog is read in one go.
+    wire.wait(0.02)
+    packets.append(packet(GAME, wire.at, position, missing, flags=ACK))
+    for step in range(60):
+        wire.wait(0.03)
+        packets.append(wire.send(xp(300 + step)))
+    feed(hub, *packets)
+    readings, notices = split(drain(tracker))
+    assert not notices and hub.tcp_gap_resets == 0
+    assert len(readings) == len(packets) - 1 and tracker.status.state == "tracking"
+
+
+def test_the_shared_live_hub_reports_the_loss_without_a_quiet_moment(captures: list[HubCapture]) -> None:
+    hub = CaptureHub(live_options=LiveCaptureOptions(packet_queue_size=10_000))
+    raw, tracker = RawModule(queue_size=10_000), XPModule(XP, queue_size=10_000)
+    hub.attach(raw)
+    hub.attach(tracker)
+    wire = Wire()
+    packets, lost_at = busy_stream(wire, 0.04)
+    with hub:
+        for item in packets:
+            captures[0].callback(item)
+        until(lambda: hub.health.packets_processed == len(packets))
+        assert tracker.status.state == "tracking"
+        health = hub.health
+    messages, (interrupted, _) = split(drain(raw))
+    assert len(messages) == len(packets) - 1 and health.tcp_gap_resets == 1
+    assert lost_at + 1.5 <= interrupted.observed_at <= lost_at + 1.55
+    assert [type(item) for item in split(drain(tracker))[1]] == [ModuleInterrupted, ModuleResumed]
+
+
+def test_a_standalone_raw_session_counts_the_gap_and_continues(captures: list[HubCapture]) -> None:
+    from bdo_toolkit.raw import LiveRawSession
+
+    wire = Wire()
+    packets, _ = busy_stream(wire, 0.04)
+    session = LiveRawSession()
+    with session:
+        for item in packets:
+            captures[0].callback(item)
+        until(lambda: session.health.packets_processed == len(packets))
+        assert session.health.tcp_gap_resets == 1 and session.error is None
+        assert sum(1 for _ in iter(lambda: session.poll(0), None)) == len(packets) - 1
+
+
+def test_a_standalone_xp_session_fails_at_the_gap_instead_of_stalling(
+        captures: list[HubCapture], tmp_path: Any) -> None:
+    from bdo_toolkit import load_opcode_profile
+    from bdo_toolkit.xp import LiveXPSession, XPTrackingError
+    from test_xp import profile_file
+
+    wire = Wire()
+    packets, _ = busy_stream(wire, 0.04)
+    session = LiveXPSession(profile=load_opcode_profile(profile_file(tmp_path)))
+    with pytest.raises(XPTrackingError, match="TCP gap detected"):
+        with session:
+            for item in packets:
+                captures[0].callback(item)
+            until(lambda: session.error is not None)
+            session.raise_if_failed()
+    assert session.status.status == "invalid" and session.health.tcp_gap_resets == 1
+
+
+def test_a_standalone_agris_session_fails_at_the_gap_instead_of_stalling(captures: list[HubCapture]) -> None:
+    from bdo_toolkit.agris import AgrisDetectionError, LiveAgrisSession
+
+    wire = Wire()
+    packets, _ = busy_stream(wire, 0.04)
+    session = LiveAgrisSession(expected_maximum_points=100_000)
+    with pytest.raises(AgrisDetectionError, match="TCP gap"):
+        with session:
+            for item in packets:
+                captures[0].callback(item)
+            until(lambda: session.error is not None)
+            session.raise_if_failed()
+    assert session.health.tcp_gap_resets == 1
 
 
 def test_three_modules_share_one_live_capture(captures: list[HubCapture], tmp_path: Any, core: str) -> None:

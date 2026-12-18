@@ -131,6 +131,10 @@ class FrameHub:
         self.rejected = 0
         # The latest packet time, or the owner's clock when that is later.
         self.clock = 0.0
+        # When the record being dispatched was seen: its packet's capture
+        # time, or the owner's clock for a timer that ran without a packet.
+        self.observed_at = 0.0
+        self._live = live
         self._isolate = isolate
         self._flows: dict[int, FlowKey] = {}
         self._slots: tuple[ModuleSlot, ...] = ()
@@ -196,15 +200,28 @@ class FrameHub:
 
     def feed(self, link_type: int, timestamp: float, data: bytes) -> None:
         """One captured packet."""
-        records = self._source.feed(link_type, timestamp, data)
+        source = self._source
+        if timestamp > self.observed_at:
+            self.observed_at = timestamp
+        records = source.feed(link_type, timestamp, data)
         if records:
             self._dispatch(records, link_type, data)
+        if self._live:
+            # A live gap otherwise expires only when the owner finds the wire
+            # quiet, which never happens under steady traffic. Packets arrive
+            # in capture order, so this packet's own capture time proves the
+            # deadline passed on the wire; a backlog read late proves nothing
+            # more than that.
+            due = source.next_deadline()
+            if due is not None and due <= timestamp:
+                self._dispatch(source.service(timestamp))
         self._advance()
 
     def service_gaps(self, now: float) -> int:
         """Expire gaps on the owner's clock; live owners only."""
         before = self.tcp_gap_resets
         self.clock = max(self.clock, now)
+        self.observed_at = max(self.observed_at, now)
         self._dispatch(self._source.service(now))
         self._advance()
         return self.tcp_gap_resets - before
@@ -446,7 +463,7 @@ class SharedModule[R](HubModule):
             return
         if self._state == "interrupted":
             self.reader.notice(ModuleResumed(
-                self.name, self._cause, self.hub.clock,
+                self.name, self._cause, self.hub.observed_at,
                 connection_changed=connection != self._connection, withheld=self._withheld))
             self._withheld = 0
         self._state, self._reason = "tracking", None
@@ -471,7 +488,7 @@ class SharedModule[R](HubModule):
         if self._state != "interrupted":
             self._state, self._reason, self._cause = "interrupted", reason, cause
             self._previous = self.detail() if previous is None else previous
-            self.reader.notice(ModuleInterrupted(self.name, cause, reason, self.hub.clock, self._previous))
+            self.reader.notice(ModuleInterrupted(self.name, cause, reason, self.hub.observed_at, self._previous))
         self.restart()
 
     # For the hub and its owner --------------------------------------------
