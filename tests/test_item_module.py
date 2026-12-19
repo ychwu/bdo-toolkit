@@ -7,7 +7,8 @@ from typing import Any
 
 import pytest
 
-from bdo_toolkit import BDOEvent, EventFilter
+from bdo_toolkit import BDOEvent, EventFilter, replay_pcap
+from bdo_toolkit._capture_hub import CaptureHub
 from bdo_toolkit._hub import FrameHub, ModuleInterrupted, ModuleResumed
 from bdo_toolkit._item_module import SharedItemModule
 from bdo_toolkit._protocol import FlowKey
@@ -19,7 +20,8 @@ from _support.framing import framing_message, framing_profile
 from test_agris_profiles import LAYOUT as AGRIS
 from test_frame_core import frame as raw_frame
 from test_hub import (  # noqa: F401  (core: every test runs on both cores)
-    FIN, GAME, OTHER, RST, SYN, Wire, agris, core, drain, feed, make_hub, settle_gap, split, xp,
+    FIN, GAME, OTHER, RST, SYN, HubCapture, Wire, agris, captures, core, drain, feed, make_hub,
+    settle_gap, split, until, xp,
 )
 from test_xp import LAYOUT as XP
 
@@ -253,3 +255,41 @@ def test_four_modules_on_one_hub_each_get_what_they_get_alone(combined_profile: 
     assert sum("ModuleInterrupted" in row for row in together["items"]) == 2
     assert any("XPReading" in row for row in together["xp"])
     assert any("AgrisBalance" in row for row in together["agris"])
+
+
+def test_four_modules_share_one_live_capture_and_the_saved_file_replays_the_same(
+    captures: list[HubCapture], tmp_path: Any, combined_profile: Any, core: str,
+) -> None:
+    saved = tmp_path / "shared.pcap"
+    hub = CaptureHub(save_pcap=saved)
+    modules = {
+        "raw": RawModule(),
+        "xp": XPModule(combined_profile.xp),
+        "agris": AgrisModule(expected_maximum_points=100_000, layout=combined_profile.agris),
+        "items": SharedItemModule(combined_profile),
+    }
+    for module in modules.values():
+        hub.attach(module)
+    wire = Wire()
+    balances = agris(99960, 99920)
+    sent = [wire.flag(SYN), wire.send(character_load()), wire.send(xp(100)), wire.send(balances[0]),
+            wire.send(receipt(7003)), wire.send(storage()), wire.send(xp(140)),
+            wire.send(balances[1]), wire.send(receipt(7004))]
+    with hub:
+        for item in sent:
+            captures[0].callback(item)
+        until(lambda: hub.health.packets_processed == len(sent))
+        assert modules["items"].status.detail.state_reliable
+    live = drain(modules["items"])
+    assert kinds(live) == ["inventory_snapshot", "item_received", "item_received", "storage_record"]
+    assert [row.net_xp for row in drain(modules["xp"])] == [0, 40]
+    assert [row.remaining_points for row in drain(modules["agris"])] == [99960, 99920]
+    assert len(drain(modules["raw"])) == 8
+    assert hub.health.capture_is_clean and hub.health.core == core
+
+    def fields(event: BDOEvent) -> dict[str, Any]:
+        # The file stores microseconds.
+        return {name: value for name, value in event.to_dict().items() if name != "timestamp"}
+
+    replayed = list(replay_pcap(saved, opcode_profile=combined_profile, ports=(8884, 8885, 8889)))
+    assert sorted(map(repr, map(fields, replayed))) == sorted(map(repr, map(fields, live)))
