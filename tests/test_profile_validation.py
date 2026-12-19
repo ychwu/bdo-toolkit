@@ -7,7 +7,7 @@ import json
 import pytest
 
 from bdo_toolkit import ProfileError, load_opcode_profile, replay_pcap
-from bdo_toolkit._framing import TargetMessageScanner
+from _support.packets import decode_message
 from bdo_toolkit._protocol import FlowKey, PacketContext
 from bdo_toolkit._specs import event_specs_from_profile
 from bdo_toolkit.calibration import MessageSpec, update_profile
@@ -112,10 +112,6 @@ def test_runtime_loot_profile_preserves_disjoint_length_variants(tmp_path):
     } == {(58, 244), (66, 252)}
 
     events = []
-    scanner = TargetMessageScanner(
-        lambda event, _raw: events.append(event),
-        loaded.specs,
-    )
     context = PacketContext(
         timestamp=1.0,
         flow=FlowKey("10.0.0.1", 8889, "10.0.0.2", 50000),
@@ -130,7 +126,7 @@ def test_runtime_loot_profile_preserves_disjoint_length_variants(tmp_path):
         message[23:27] = (7003).to_bytes(4, "little")
         message[27:31] = (3).to_bytes(4, "little")
         message[instance_offset : instance_offset + 8] = instance
-        scanner.scan_standalone(bytes(message), context)
+        events.extend(decode_message(loaded.specs, message, context))
 
     assert [
         (event.message_length, event.item_instance) for event in events

@@ -7,8 +7,9 @@ import pytest
 
 from fixture_paths import JULY17_OPCODE_PROFILE
 from bdo_toolkit import EventFilter
-from bdo_toolkit._engine import PacketEngine, toolkit_event_from_record
-from bdo_toolkit._framing import FrameCollectorScanner, TargetMessageScanner
+from bdo_toolkit._engine import toolkit_event_from_record
+from _support.packets import ItemEngine, decode_message
+from bdo_toolkit._framing import FrameCollectorScanner
 from bdo_toolkit._protocol import (
     BDOFrame,
     EventSpec,
@@ -62,7 +63,7 @@ SYNTHETIC_EVENT_SPECS = (
 
 
 def _make_engine(events):
-    return PacketEngine(
+    return ItemEngine(
         server_ports=(8889,),
         event_specs=SYNTHETIC_EVENT_SPECS,
         on_event=lambda event, raw: events.append(event),
@@ -129,83 +130,6 @@ def test_known_item_sources_reach_events_and_exact_filters():
         ).allows(event)
 
 
-def _slow_can_anchor_at_start(specs, data: bytes) -> bool:
-    """Frozen byte-by-byte reference for the optimized anchor predicate."""
-    if len(data) < 5:
-        return False
-    for offset in range(len(data) - 4):
-        message_length = int.from_bytes(data[offset : offset + 2], "little")
-        for spec in specs:
-            if data[offset + 2 : offset + 5] != spec.signature:
-                continue
-            if not spec.min_message_length <= message_length <= 0xFFFF:
-                continue
-            if TargetMessageScanner._message_length_matches_spec(
-                spec, message_length
-            ):
-                return True
-    return False
-
-
-def test_target_anchor_skips_invalid_signature_before_valid_header():
-    spec = EventSpec(
-        "LOOT_PREVIEW",
-        0x1234,
-        5,
-        9,
-        13,
-        single_record_message_length=13,
-    )
-    scanner = TargetMessageScanner(lambda *_: None, (spec,))
-    invalid = (12).to_bytes(2, "little") + spec.signature + b"\x00" * 8
-    valid = (13).to_bytes(2, "little") + spec.signature + b"\x00" * 8
-
-    assert scanner.can_anchor_at_start(invalid + valid)
-    assert not scanner.can_anchor_at_start(spec.signature + b"\x00" * 16)
-    assert not scanner.can_anchor_at_start(b"\x00" + spec.signature + b"\x00" * 16)
-
-
-def test_target_anchor_optimized_search_matches_slow_reference():
-    specs = (
-        EventSpec(
-            "LOOT_PREVIEW",
-            0x1234,
-            5,
-            9,
-            13,
-            single_record_message_length=13,
-        ),
-        EventSpec(
-            "LOOT_PREVIEW",
-            0x1234,
-            5,
-            9,
-            21,
-            single_record_message_length=21,
-        ),
-        EventSpec("INVENTORY_TRANSFER", 0x4321, 5, 9, 13),
-    )
-    scanner = TargetMessageScanner(lambda *_: None, specs)
-    rng = random.Random(0xBD0)
-
-    for _ in range(500):
-        data = bytearray(rng.randrange(0, 257))
-        for index in range(len(data)):
-            data[index] = rng.randrange(256)
-        if len(data) >= 5 and rng.randrange(3) == 0:
-            spec = rng.choice(specs)
-            offset = rng.randrange(len(data) - 4)
-            data[offset : offset + 2] = rng.choice(
-                (0, 4, 13, 21, 244, 0xFFFF)
-            ).to_bytes(2, "little")
-            data[offset + 2 : offset + 5] = spec.signature
-
-        frozen = bytes(data)
-        assert scanner.can_anchor_at_start(frozen) == _slow_can_anchor_at_start(
-            specs, frozen
-        )
-
-
 def test_generic_frame_tap_uses_known_opcode_to_escape_bogus_large_length():
     frames: list[BDOFrame] = []
     scanner = FrameCollectorScanner(frames.append, known_opcodes=(0x1234,))
@@ -268,11 +192,8 @@ def test_same_opcode_layout_selection_is_not_profile_order_dependent():
     second = EventSpec("LOOT_PREVIEW", 0x4321, 24, 28, 32)
 
     for ordered_specs in ((first, second), (second, first)):
-        events = []
-        scanner = TargetMessageScanner(
-            lambda event, _raw: events.append(event), ordered_specs
-        )
-        scanner.scan_standalone(
+        events = decode_message(
+            ordered_specs,
             _same_opcode_layout_frame(
                 populate_first=False,
                 populate_second=True,
@@ -284,16 +205,11 @@ def test_same_opcode_layout_selection_is_not_profile_order_dependent():
 
 
 def test_same_opcode_layout_ambiguity_fails_closed():
-    events = []
-    scanner = TargetMessageScanner(
-        lambda event, _raw: events.append(event),
+    events = decode_message(
         (
             EventSpec("LOOT_PREVIEW", 0x4321, 12, 16, 20),
             EventSpec("LOOT_PREVIEW", 0x4321, 24, 28, 32),
         ),
-    )
-
-    scanner.scan_standalone(
         _same_opcode_layout_frame(populate_first=True, populate_second=True),
         _frame_context(),
     )

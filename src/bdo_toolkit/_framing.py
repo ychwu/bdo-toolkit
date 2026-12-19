@@ -555,7 +555,7 @@ def _decode_candidates(
                 message[spec.source_context_offset : source_context_end]
             )
 
-        decoded_events = TargetMessageScanner._decode_events_from_message(
+        decoded_events = _decode_events_from_message(
             spec=spec,
             message=message,
             source_context_candidate=source_context_candidate,
@@ -635,388 +635,188 @@ class FrameMessageDecoder:
         )
 
 
-class TargetMessageScanner:
-    """Find target BDO messages in a contiguous application byte stream."""
+def _decode_events_from_message(
+    *,
+    spec: EventSpec,
+    message: bytes,
+    source_context_candidate: Optional[bytes],
+    context: PacketContext,
+    stream_sequence: Optional[int],
+) -> Optional[list[LootEvent]]:
+    is_inventory_snapshot = (
+        spec.label == "INVENTORY_TRANSFER"
+        and source_context_candidate == CHARACTER_LOAD_CONTEXT
+    )
+    quantity_bytes = (
+        _INVENTORY_SNAPSHOT_QUANTITY_BYTES
+        if is_inventory_snapshot
+        else _TRANSFER_QUANTITY_BYTES
+    )
+    declared_storage_deltas = (
+        _declared_storage_record_deltas(spec, message)
+        if spec.label == "INVENTORY_TO_STORAGE"
+        else None
+    )
 
-    def __init__(
-        self,
-        callback: EventCallback,
-        event_specs: Iterable[EventSpec],
-        message_observer: Optional[MessageObserver] = None,
-    ) -> None:
-        self._buffer = bytearray()
-        self._buffer_start_sequence: Optional[int] = None
-        self._callback = callback
-        self._message_observer = message_observer
-        signature_groups: dict[bytes, list[EventSpec]] = {}
-        for spec in event_specs:
-            signature_groups.setdefault(spec.signature, []).append(spec)
-        self._signature_groups = tuple(
-            (signature, tuple(specs))
-            for signature, specs in signature_groups.items()
+    if is_inventory_snapshot:
+        # Character-load frames are all-or-nothing.  They may resemble a
+        # normal transfer record, but must never fall back to record-one
+        # or marker scanning when their declared layout is malformed.
+        snapshot_deltas = _declared_inventory_snapshot_record_deltas(
+            spec,
+            message,
         )
-
-    def reset(self) -> None:
-        self._buffer.clear()
-        self._buffer_start_sequence = None
-
-    def can_anchor_at_start(self, data: bytes) -> bool:
-        """Return whether the bytes contain a configured recovery header."""
-        if len(data) < 5:
-            return False
-        for signature, specs in self._signature_groups:
-            signature_at = data.find(signature, 2)
-            while signature_at >= 0:
-                message_start = signature_at - 2
-                message_length = int.from_bytes(
-                    data[message_start:signature_at], "little"
+        if snapshot_deltas is None:
+            return None
+        candidate_deltas = snapshot_deltas
+    else:
+        structural_deltas = _structural_record_deltas(
+            spec,
+            message,
+            declared_storage_deltas,
+        )
+        if structural_deltas is not None:
+            candidate_deltas = structural_deltas
+        else:
+            # None means this layout cannot use structural validation.
+            # A supported layout that fails it returns [] and must never
+            # reach this weaker configured-stride decoder. _scan already
+            # proved the configured length for these layouts.
+            candidate_deltas = []
+            offset_delta = 0
+            while True:
+                required_end = max(
+                    spec.item_offset + offset_delta + 4,
+                    spec.quantity_offset
+                    + offset_delta
+                    + _TRANSFER_QUANTITY_BYTES,
                 )
-                for spec in specs:
-                    if not (
-                        spec.min_message_length
-                        <= message_length
-                        <= MAX_TARGET_MESSAGE_LENGTH
-                    ):
-                        continue
-                    if self._message_length_matches_spec(spec, message_length):
-                        return True
-                signature_at = data.find(signature, signature_at + 1)
-        return False
-
-    def feed(
-        self, data: bytes, context: PacketContext,
-        *, framing: Optional[FrameCollectorScanner] = None,
-    ) -> None:
-        if not data:
-            return
-        if not self._buffer:
-            self._buffer_start_sequence = context.stream_start
-        self._buffer.extend(data)
-        self._scan(context, framing=framing)
-
-    def scan_standalone(self, data: bytes, context: PacketContext) -> None:
-        if not data:
-            return
-        saved_buffer = self._buffer
-        saved_buffer_start_sequence = self._buffer_start_sequence
-        self._buffer = bytearray(data)
-        self._buffer_start_sequence = context.stream_start
-        try:
-            self._scan(context)
-        finally:
-            self._buffer = saved_buffer
-            self._buffer_start_sequence = saved_buffer_start_sequence
-
-    def _discard_prefix(self, byte_count: int) -> None:
-        if byte_count <= 0:
-            return
-        del self._buffer[:byte_count]
-        if self._buffer_start_sequence is not None:
-            self._buffer_start_sequence += byte_count
-        if not self._buffer:
-            self._buffer_start_sequence = None
-
-    def _scan(
-        self, context: PacketContext, *, framing: Optional[FrameCollectorScanner] = None,
-    ) -> None:
-        while True:
-            complete_candidates: list[tuple[int, int, EventSpec]] = []
-            incomplete_candidate: Optional[tuple[int, int, EventSpec]] = None
-
-            # Search all known opcode signatures. A signature begins at header
-            # byte 2, so the two bytes immediately before it are the length.
-            for signature, specs in self._signature_groups:
-                search_at = 0
-                while True:
-                    signature_at = self._buffer.find(signature, search_at)
-                    if signature_at < 0:
-                        break
-                    search_at = signature_at + 1
-
-                    message_start = signature_at - 2
-                    if message_start < 0:
-                        continue
-
-                    message_length = int.from_bytes(
-                        self._buffer[message_start : message_start + 2], "little"
+                if spec.inventory_slot_offset is not None:
+                    required_end = max(
+                        required_end,
+                        spec.inventory_slot_offset + offset_delta + 1,
                     )
-                    # An opcode-shaped payload can claim bytes belonging to
-                    # later top-level targets. Waiting for it would timestamp
-                    # those targets on a later feed and lose their boundary proof.
-                    if framing is not None and self._buffer_start_sequence is not None:
-                        start = self._buffer_start_sequence + message_start
-                        if framing.crosses_target_boundary(start, start + message_length):
-                            continue
-                    for spec in specs:
-                        if not (
-                            spec.min_message_length
-                            <= message_length
-                            <= MAX_TARGET_MESSAGE_LENGTH
-                        ):
-                            continue
-                        if not self._message_length_matches_spec(
-                            spec, message_length
-                        ):
-                            continue
+                if spec.item_instance_offset is not None:
+                    required_end = max(
+                        required_end,
+                        spec.item_instance_offset + offset_delta + 8,
+                    )
+                if spec.storage_instance_offset is not None:
+                    required_end = max(
+                        required_end,
+                        spec.storage_instance_offset + offset_delta + 8,
+                    )
+                if required_end > len(message):
+                    break
+                candidate_deltas.append(offset_delta)
+                if spec.repeat_stride is None:
+                    break
+                offset_delta += spec.repeat_stride
 
-                        candidate = (message_start, message_length, spec)
-                        if message_start + message_length <= len(self._buffer):
-                            if (
-                                not complete_candidates
-                                or message_start < complete_candidates[0][0]
-                            ):
-                                complete_candidates = [candidate]
-                            elif message_start == complete_candidates[0][0]:
-                                complete_candidates.append(candidate)
-                        elif (
-                            incomplete_candidate is None
-                            or message_start < incomplete_candidate[0]
-                        ):
-                            incomplete_candidate = candidate
-
-            if not complete_candidates:
-                if incomplete_candidate is not None:
-                    # Retain the incomplete target frame and wait for more TCP
-                    # bytes. Bytes before it cannot be part of that frame.
-                    message_start = incomplete_candidate[0]
-                    if message_start:
-                        self._discard_prefix(message_start)
-                else:
-                    # Retain enough trailing bytes to catch a five-byte header
-                    # split across the next TCP segment.
-                    if len(self._buffer) > 4:
-                        self._discard_prefix(len(self._buffer) - 4)
-                return
-
-            # An earlier incomplete frame may contain a later complete-looking
-            # signature in its payload.  Preserve it until its declared bytes
-            # arrive instead of skipping ahead and decoding the nested bytes.
-            if (
-                incomplete_candidate is not None
-                and incomplete_candidate[0] < complete_candidates[0][0]
-            ):
-                message_start = incomplete_candidate[0]
-                if message_start:
-                    self._discard_prefix(message_start)
-                return
-
-            message_start, message_length, _ = complete_candidates[0]
-            message_end = message_start + message_length
-            message = bytes(self._buffer[message_start:message_end])
-            stream_sequence = (
-                self._buffer_start_sequence + message_start
-                if self._buffer_start_sequence is not None
-                else None
-            )
-
-            decoded = _decode_candidates(
-                tuple(spec for _, _, spec in complete_candidates),
-                message,
-                context,
-                stream_sequence,
-                self._message_observer,
-            )
-            # Same-opcode layouts are alternatives, not an order-dependent
-            # fallback list.  Decode only when exactly one layout proves its
-            # geometry; reject both malformed and genuinely ambiguous frames.
-            if decoded is None:
-                self._discard_prefix(message_start + 1)
-                continue
-
-            for event in decoded:
-                self._callback(event, message)
-
-            # Consume through the end of the decoded message and continue in
-            # case another target message is already buffered.
-            self._discard_prefix(message_end)
-
-    @staticmethod
-    def _message_length_matches_spec(spec: EventSpec, message_length: int) -> bool:
-        return _message_length_matches_spec(spec, message_length)
-
-    @staticmethod
-    def _decode_events_from_message(
-        *,
-        spec: EventSpec,
-        message: bytes,
-        source_context_candidate: Optional[bytes],
-        context: PacketContext,
-        stream_sequence: Optional[int],
-    ) -> Optional[list[LootEvent]]:
-        is_inventory_snapshot = (
-            spec.label == "INVENTORY_TRANSFER"
-            and source_context_candidate == CHARACTER_LOAD_CONTEXT
+    records: list[tuple[int, int]] = []
+    for offset_delta in candidate_deltas:
+        item_offset = spec.item_offset + offset_delta
+        quantity_offset = spec.quantity_offset + offset_delta
+        required_end = max(
+            item_offset + 4,
+            quantity_offset + quantity_bytes,
         )
-        quantity_bytes = (
-            _INVENTORY_SNAPSHOT_QUANTITY_BYTES
-            if is_inventory_snapshot
-            else _TRANSFER_QUANTITY_BYTES
+        if spec.inventory_slot_offset is not None:
+            required_end = max(
+                required_end, spec.inventory_slot_offset + offset_delta + 1
+            )
+        if spec.item_instance_offset is not None:
+            required_end = max(
+                required_end, spec.item_instance_offset + offset_delta + 8
+            )
+        if spec.storage_instance_offset is not None:
+            required_end = max(
+                required_end, spec.storage_instance_offset + offset_delta + 8
+            )
+        if required_end > len(message):
+            continue
+        records.append((offset_delta, item_offset))
+
+    storage_id: Optional[int] = None
+    if spec.label == "INVENTORY_TO_STORAGE" and records:
+        if (
+            spec.source_context_offset is not None
+            and source_context_candidate is not None
+            and len(source_context_candidate) == 4
+        ):
+            # Calibration owns this column. Runtime never scans for a
+            # known-looking town key: an incomplete profile stays
+            # unresolved, and a new numeric ID stays attached to its true
+            # field for an explicit registry diagnostic.
+            storage_id = int.from_bytes(source_context_candidate, "little")
+        # Framing proves records and destination only.  Operation semantics
+        # are stateful: decrement evidence proves manual live activity,
+        # the shared-token companion chain proves worker live activity,
+        # and a hydration cohort proves snapshot state.  No patch-specific
+        # mode or token byte is consulted here, so every storage record
+        # leaves the decoder neutral.
+
+    events: list[LootEvent] = []
+    for record_index, (offset_delta, item_offset) in enumerate(records, 1):
+        quantity_offset = spec.quantity_offset + offset_delta
+        item_id = int.from_bytes(message[item_offset : item_offset + 4], "little")
+        quantity = int.from_bytes(
+            message[quantity_offset : quantity_offset + quantity_bytes],
+            "little",
         )
-        declared_storage_deltas = (
-            _declared_storage_record_deltas(spec, message)
-            if spec.label == "INVENTORY_TO_STORAGE"
+
+        if item_id <= 0 or item_id > MAX_PLAUSIBLE_ITEM_ID or quantity <= 0:
+            continue
+
+        inventory_slot = (
+            message[spec.inventory_slot_offset + offset_delta]
+            if spec.inventory_slot_offset is not None
             else None
         )
-
-        if is_inventory_snapshot:
-            # Character-load frames are all-or-nothing.  They may resemble a
-            # normal transfer record, but must never fall back to record-one
-            # or marker scanning when their declared layout is malformed.
-            snapshot_deltas = _declared_inventory_snapshot_record_deltas(
-                spec,
-                message,
+        item_instance = (
+            bytes(
+                message[
+                    spec.item_instance_offset
+                    + offset_delta : spec.item_instance_offset
+                    + offset_delta
+                    + 8
+                ]
             )
-            if snapshot_deltas is None:
-                return None
-            candidate_deltas = snapshot_deltas
-        else:
-            structural_deltas = _structural_record_deltas(
-                spec,
-                message,
-                declared_storage_deltas,
+            if spec.item_instance_offset is not None
+            else None
+        )
+        storage_instance = (
+            bytes(
+                message[
+                    spec.storage_instance_offset
+                    + offset_delta : spec.storage_instance_offset
+                    + offset_delta
+                    + 8
+                ]
             )
-            if structural_deltas is not None:
-                candidate_deltas = structural_deltas
-            else:
-                # None means this layout cannot use structural validation.
-                # A supported layout that fails it returns [] and must never
-                # reach this weaker configured-stride decoder. _scan already
-                # proved the configured length for these layouts.
-                candidate_deltas = []
-                offset_delta = 0
-                while True:
-                    required_end = max(
-                        spec.item_offset + offset_delta + 4,
-                        spec.quantity_offset
-                        + offset_delta
-                        + _TRANSFER_QUANTITY_BYTES,
-                    )
-                    if spec.inventory_slot_offset is not None:
-                        required_end = max(
-                            required_end,
-                            spec.inventory_slot_offset + offset_delta + 1,
-                        )
-                    if spec.item_instance_offset is not None:
-                        required_end = max(
-                            required_end,
-                            spec.item_instance_offset + offset_delta + 8,
-                        )
-                    if spec.storage_instance_offset is not None:
-                        required_end = max(
-                            required_end,
-                            spec.storage_instance_offset + offset_delta + 8,
-                        )
-                    if required_end > len(message):
-                        break
-                    candidate_deltas.append(offset_delta)
-                    if spec.repeat_stride is None:
-                        break
-                    offset_delta += spec.repeat_stride
-
-        records: list[tuple[int, int]] = []
-        for offset_delta in candidate_deltas:
-            item_offset = spec.item_offset + offset_delta
-            quantity_offset = spec.quantity_offset + offset_delta
-            required_end = max(
-                item_offset + 4,
-                quantity_offset + quantity_bytes,
+            if spec.storage_instance_offset is not None
+            else None
+        )
+        events.append(
+            LootEvent(
+                label=spec.label,
+                opcode=spec.opcode,
+                item_id=item_id,
+                quantity=quantity,
+                inventory_slot=inventory_slot,
+                source_context_candidate=source_context_candidate,
+                item_instance=item_instance,
+                storage_instance=storage_instance,
+                message_length=len(message),
+                default_context=spec.default_context,
+                context=context,
+                stream_sequence=stream_sequence,
+                record_offset=item_offset,
+                record_index=record_index if len(records) > 1 else None,
+                record_count=len(records) if len(records) > 1 else None,
+                storage_id=storage_id,
             )
-            if spec.inventory_slot_offset is not None:
-                required_end = max(
-                    required_end, spec.inventory_slot_offset + offset_delta + 1
-                )
-            if spec.item_instance_offset is not None:
-                required_end = max(
-                    required_end, spec.item_instance_offset + offset_delta + 8
-                )
-            if spec.storage_instance_offset is not None:
-                required_end = max(
-                    required_end, spec.storage_instance_offset + offset_delta + 8
-                )
-            if required_end > len(message):
-                continue
-            records.append((offset_delta, item_offset))
-
-        storage_id: Optional[int] = None
-        if spec.label == "INVENTORY_TO_STORAGE" and records:
-            if (
-                spec.source_context_offset is not None
-                and source_context_candidate is not None
-                and len(source_context_candidate) == 4
-            ):
-                # Calibration owns this column. Runtime never scans for a
-                # known-looking town key: an incomplete profile stays
-                # unresolved, and a new numeric ID stays attached to its true
-                # field for an explicit registry diagnostic.
-                storage_id = int.from_bytes(source_context_candidate, "little")
-            # Framing proves records and destination only.  Operation semantics
-            # are stateful: decrement evidence proves manual live activity,
-            # the shared-token companion chain proves worker live activity,
-            # and a hydration cohort proves snapshot state.  No patch-specific
-            # mode or token byte is consulted here, so every storage record
-            # leaves the decoder neutral.
-
-        events: list[LootEvent] = []
-        for record_index, (offset_delta, item_offset) in enumerate(records, 1):
-            quantity_offset = spec.quantity_offset + offset_delta
-            item_id = int.from_bytes(message[item_offset : item_offset + 4], "little")
-            quantity = int.from_bytes(
-                message[quantity_offset : quantity_offset + quantity_bytes],
-                "little",
-            )
-
-            if item_id <= 0 or item_id > MAX_PLAUSIBLE_ITEM_ID or quantity <= 0:
-                continue
-
-            inventory_slot = (
-                message[spec.inventory_slot_offset + offset_delta]
-                if spec.inventory_slot_offset is not None
-                else None
-            )
-            item_instance = (
-                bytes(
-                    message[
-                        spec.item_instance_offset
-                        + offset_delta : spec.item_instance_offset
-                        + offset_delta
-                        + 8
-                    ]
-                )
-                if spec.item_instance_offset is not None
-                else None
-            )
-            storage_instance = (
-                bytes(
-                    message[
-                        spec.storage_instance_offset
-                        + offset_delta : spec.storage_instance_offset
-                        + offset_delta
-                        + 8
-                    ]
-                )
-                if spec.storage_instance_offset is not None
-                else None
-            )
-            events.append(
-                LootEvent(
-                    label=spec.label,
-                    opcode=spec.opcode,
-                    item_id=item_id,
-                    quantity=quantity,
-                    inventory_slot=inventory_slot,
-                    source_context_candidate=source_context_candidate,
-                    item_instance=item_instance,
-                    storage_instance=storage_instance,
-                    message_length=len(message),
-                    default_context=spec.default_context,
-                    context=context,
-                    stream_sequence=stream_sequence,
-                    record_offset=item_offset,
-                    record_index=record_index if len(records) > 1 else None,
-                    record_count=len(records) if len(records) > 1 else None,
-                    storage_id=storage_id,
-                )
-            )
-        if events:
-            return events
-        return [] if is_inventory_snapshot and not candidate_deltas else None
+        )
+    if events:
+        return events
+    return [] if is_inventory_snapshot and not candidate_deltas else None

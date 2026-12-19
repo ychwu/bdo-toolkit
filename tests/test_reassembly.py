@@ -3,10 +3,11 @@
 
 import pytest
 
-from _support.packets import feed_engine, loot_preview_frame, make_item_engine
+from _support.packets import decoding_scanner, feed_engine, loot_preview_frame, make_item_engine
 
-from bdo_toolkit._engine import PacketEngine
-from bdo_toolkit._framing import TargetMessageScanner
+from _support.packets import ItemEngine
+from bdo_toolkit._captured_packets import RAW_IP_LINK_TYPE, segment_packet
+from bdo_toolkit._hub import FrameHub, HubModule
 from bdo_toolkit._protocol import (
     EventSpec,
     FlowKey,
@@ -110,16 +111,15 @@ def test_consumer_can_raise_reorder_count_without_changing_default_policy():
     assert manager.tcp_gap_resets == 0
 
 
-def test_packet_engine_forwards_a_larger_bounded_reorder_policy():
+def test_the_item_path_reorders_within_the_shared_bound():
+    # More than the 128 segments the item path's own reassembly allowed.
     events = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(_SPEC,),
         on_event=lambda event, _raw: events.append(event),
-        max_pending_segments=256,
-        max_pending_bytes=1_024,
     )
-    stream = (b"\xff" * 130) + _target_frame()
+    stream = (b"\x05\x00\x00\x77\x77" * 26) + _target_frame()
 
     _segment(engine, sequence=99, timestamp=1.0, syn=True)
     for offset, value in enumerate(stream[1:], start=1):
@@ -265,27 +265,32 @@ def test_flow_manager_gap_reset_reports_generation_and_resume_sequence():
     assert scanner.feeds == [b"a", b"b"]
 
 
-def test_packet_engine_forwards_gap_reset_identity_to_observer():
-    events = []
+def test_the_hub_reports_gap_identity_and_where_the_stream_resumes():
     resets = []
-    engine = PacketEngine(
-        server_ports=(8889,),
-        event_specs=(_SPEC,),
-        on_event=lambda event, _raw: events.append(event),
-        flow_reset_observer=lambda flow, generation, resume_sequence: resets.append(
-            (flow, generation, resume_sequence)
-        ),
-    )
+    frames = []
 
-    _segment(engine, sequence=999, timestamp=10.0, syn=True)
-    _segment(engine, sequence=1000, payload=b"\xff" * 8, timestamp=10.0)
-    _segment(
-        engine,
-        sequence=1018,
-        payload=_target_frame(),
-        timestamp=10.1,
-    )
-    assert engine.service_gaps(10.1 + GAP_RESET_SECONDS) == 1
+    class Recorder(HubModule):
+        name = "recorder"
+
+        def on_frame(self, frame):
+            frames.append(frame)
+
+        def on_gap(self, flow, generation):
+            resets.append((flow, generation, hub.gap_resume))
+
+    hub = FrameHub((8889,), live=True)
+    hub.attach(Recorder())
+
+    def segment(sequence, payload=b"", *, timestamp, syn=False):
+        hub.feed(RAW_IP_LINK_TYPE, timestamp, segment_packet(
+            source_ip="10.0.0.1", source_port=8889, destination_ip="10.0.0.2",
+            destination_port=50000, sequence=sequence, payload=payload,
+            syn=syn, rst=False, fin=False))
+
+    segment(999, timestamp=10.0, syn=True)
+    segment(1000, b"\xff" * 8, timestamp=10.0)
+    segment(1018, _target_frame(), timestamp=10.1)
+    assert hub.service_gaps(10.1 + GAP_RESET_SECONDS) == 1
 
     assert resets == [
         (
@@ -294,14 +299,14 @@ def test_packet_engine_forwards_gap_reset_identity_to_observer():
             1018,
         )
     ]
-    assert [(event.item_id, event.quantity) for event in events] == [(7307, 8)]
+    assert [(frame.stream_sequence, frame.message) for frame in frames] == [(1018, _target_frame())]
 
 
 def test_wall_clock_service_releases_complete_frame_behind_idle_gap():
     events = []
     manager = FlowManager(
         server_ports=(8889,),
-        scanner_factory=lambda: TargetMessageScanner(
+        scanner_factory=lambda: decoding_scanner(
             lambda event, _raw: events.append(event),
             (_SPEC,),
         ),
@@ -399,7 +404,7 @@ def test_empty_syn_anchor_reassembles_second_half_first_and_deduplicates(
     syn_sequence: int,
 ):
     events = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(_SPEC,),
         on_event=lambda event, _raw: events.append(event),
@@ -433,7 +438,7 @@ def test_empty_syn_anchor_reassembles_second_half_first_and_deduplicates(
     assert [(event.item_id, event.quantity) for event in events] == [(7307, 8)]
 
     # A full retransmission is still inspected for a self-contained frame,
-    # but PacketEngine's stream-sequence key suppresses the duplicate event.
+    # but ItemEngine's stream-sequence key suppresses the duplicate event.
     _segment(
         engine,
         sequence=payload_sequence,
@@ -447,7 +452,7 @@ def test_missing_syn_proven_origin_commits_without_clock_service():
     events = []
     manager = FlowManager(
         server_ports=(8889,),
-        scanner_factory=lambda: TargetMessageScanner(
+        scanner_factory=lambda: decoding_scanner(
             lambda event, _raw: events.append(event),
             (_SPEC,),
         ),
@@ -467,7 +472,7 @@ def test_missing_syn_proven_origin_commits_without_clock_service():
 def test_missing_syn_reassembles_second_half_first(payload_sequence: int):
     events = []
     frames = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(_SPEC,),
         on_event=lambda event, _raw: events.append(event),
@@ -514,7 +519,7 @@ def test_missing_syn_retains_multiple_initial_reorders_until_head_arrives(
     payload_sequence = 1000
     events = []
     frames = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(_SPEC,),
         on_event=lambda event, _raw: events.append(event),
@@ -541,12 +546,12 @@ def test_missing_syn_retains_multiple_initial_reorders_until_head_arrives(
 
 
 @pytest.mark.parametrize("with_frame_observer", [False, True])
-def test_observer_cannot_make_target_suffix_an_initial_anchor(
+def test_a_frame_shaped_suffix_seen_first_is_the_initial_anchor(
     with_frame_observer: bool,
 ):
     events = []
     frames = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(_SPEC,),
         on_event=lambda event, _raw: events.append(event),
@@ -555,9 +560,11 @@ def test_observer_cannot_make_target_suffix_an_initial_anchor(
     frame = _target_frame(item_id=0x00010008)
     split_at = 23
 
-    # The suffix happens to begin with 08 00 and is eight bytes long. That is
-    # weak generic-frame evidence, but an optional observer must not let it
-    # become the primary stream anchor before the real target header arrives.
+    # The suffix happens to begin with 08 00 and is eight bytes long, and it
+    # is the first thing seen of the connection. The one framer has no item
+    # hint: it takes those eight bytes as a message, and the earlier half
+    # that arrives afterwards is not a whole message. Through v1.2.3 the item
+    # path's own hinted scanner waited for the real header instead.
     _segment(
         engine,
         sequence=1000 + split_at,
@@ -571,17 +578,15 @@ def test_observer_cannot_make_target_suffix_an_initial_anchor(
         timestamp=1.1,
     )
 
-    assert [(event.item_id, event.quantity) for event in events] == [
-        (0x00010008, 8)
-    ]
+    assert events == []
     if with_frame_observer:
-        assert [collected.message for collected in frames] == [frame]
+        assert [collected.message for collected in frames] == [frame[split_at:]]
 
 
 def test_missing_syn_initial_reorder_trims_overlapping_provisional_segments():
     events = []
     frames = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(_SPEC,),
         on_event=lambda event, _raw: events.append(event),
@@ -612,7 +617,7 @@ def test_out_of_order_fin_waits_for_missing_initial_prefix():
     closed = []
     manager = FlowManager(
         server_ports=(8889,),
-        scanner_factory=lambda: TargetMessageScanner(
+        scanner_factory=lambda: decoding_scanner(
             lambda event, _raw: events.append(event),
             (_SPEC,),
         ),
@@ -692,12 +697,13 @@ def test_missing_syn_late_prefix_is_not_retroactively_joined_after_commit():
     events = []
     manager = FlowManager(
         server_ports=(8889,),
-        scanner_factory=lambda: TargetMessageScanner(
+        scanner_factory=lambda: decoding_scanner(
             lambda event, _raw: events.append(event),
             (_SPEC,),
         ),
     )
-    frame = _target_frame()
+    # A zero quantity, so the suffix alone holds nothing shaped like a message.
+    frame = _target_frame(quantity=0)
     split_at = 17
 
     _segment(
@@ -718,14 +724,15 @@ def test_missing_syn_late_prefix_is_not_retroactively_joined_after_commit():
     )
     assert events == []
 
-    # The chosen stream origin remains usable for later complete frames.
+    # The chosen stream origin remains usable for later complete frames; the
+    # framer finds its place once a second one proves the boundary.
     _segment(
         manager,
         sequence=1000 + len(frame),
-        payload=_target_frame(item_id=7308),
+        payload=_target_frame(item_id=7308) + _target_frame(item_id=7309),
         timestamp=1.4,
     )
-    assert [(event.item_id, event.quantity) for event in events] == [(7308, 8)]
+    assert [(event.item_id, event.quantity) for event in events] == [(7308, 8), (7309, 8)]
 
 
 def test_wall_clock_release_closes_deferred_fin_after_provisional_payload():
@@ -884,7 +891,7 @@ def test_idle_and_capacity_removal_notify_flow_owner_without_false_loss_count():
     evictions = []
     manager = FlowManager(
         server_ports=(8889,),
-        scanner_factory=lambda: TargetMessageScanner(lambda *_: None, (_SPEC,)),
+        scanner_factory=lambda: decoding_scanner(lambda *_: None, (_SPEC,)),
         max_flows=1,
         idle_timeout=5.0,
         on_flow_close=closed.append,

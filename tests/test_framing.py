@@ -15,7 +15,7 @@ from _support.framing import (
 from _support.packets import feed_engine, make_item_engine
 
 from bdo_toolkit import EventFilter
-from bdo_toolkit._engine import PacketEngine
+from _support.packets import ItemEngine
 from bdo_toolkit._framing import (
     FrameMessageDecoder,
     _declared_inventory_snapshot_record_deltas,
@@ -71,7 +71,7 @@ def test_runtime_derives_changed_batch_stride_from_records(saved_stride):
     """A single-record profile must decode a later batch and stale stride."""
     decoded: list = []
     spec = replace(_july17_storage_spec(), repeat_stride=saved_stride)
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -104,7 +104,7 @@ def test_declared_storage_batch_with_one_invalid_record_fails_closed(
     message[258 + offset : 258 + offset + len(invalid_value)] = invalid_value
     decoded: list = []
     spec = _july17_storage_spec()
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -124,7 +124,7 @@ def test_current_wrapper_cannot_fall_back_after_count_geometry_conflicts():
     message[16:18] = (3).to_bytes(2, "little")
     decoded: list = []
     spec = _july17_storage_spec()
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -157,7 +157,7 @@ def test_storage_profile_without_count_authority_fails_closed():
         single_record_message_length=261,
         default_context="Storage",
     )
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -201,7 +201,7 @@ def test_declared_count_decodes_arehaza_records_without_marker():
     """The first three real Arehaza item types do not carry the FF marker."""
     decoded: list = []
     spec = _july17_storage_spec()
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -243,7 +243,7 @@ def _august7_storage_wrapper(
 def test_august_storage_layout_decodes_dynamic_count_and_destination():
     decoded: list = []
     spec = _august7_storage_spec()
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -269,7 +269,7 @@ def test_whole_frame_decoder_gives_the_stream_scanner_records(saved_stride):
     """One decision for both readers: same records from a whole frame."""
     scanned: list = []
     spec = replace(_july17_storage_spec(), repeat_stride=saved_stride)
-    engine = PacketEngine(server_ports=(8889,), event_specs=(spec,),
+    engine = ItemEngine(server_ports=(8889,), event_specs=(spec,),
                           on_event=lambda event, raw: scanned.append(event))
     feed_engine(engine, 1, _july17_structural_batch())
     engine.finish()

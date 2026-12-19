@@ -16,7 +16,7 @@ from bdo_toolkit import (
     load_opcode_profile,
     replay_pcap,
 )
-from bdo_toolkit._engine import PacketEngine
+from _support.packets import ItemEngine
 from bdo_toolkit._protocol import BDOFrame, FlowKey, PacketContext
 from bdo_toolkit._specs import event_specs_from_profile
 from bdo_toolkit.calibration import (
@@ -1027,7 +1027,7 @@ def test_post_patch_storage_profile_keeps_context_and_stride(tmp_path):
         message[offset + 4 : offset + 8] = (1).to_bytes(4, "little")
         message[offset + 35 : offset + 43] = (index + 1).to_bytes(8, "little")
     decoded: list = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=loaded.specs,
         on_event=lambda event, raw: decoded.append(event),
@@ -1092,7 +1092,7 @@ def test_post_patch_profile_uses_its_own_single_record_lengths(tmp_path):
     storage[72:80] = b"\x22" * 8
 
     decoded: list = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=loaded.specs,
         on_event=lambda event, raw: decoded.append(event),
@@ -1190,7 +1190,7 @@ def test_calibration_discovers_changed_context_and_mixed_batch_stride(tmp_path):
     )
     loaded = event_specs_from_profile(load_opcode_profile(profile_path))
     decoded: list = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=loaded.specs,
         on_event=lambda event, raw: decoded.append(event),

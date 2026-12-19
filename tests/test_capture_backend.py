@@ -16,7 +16,7 @@ from fixture_paths import JULY17_OPCODE_PROFILE
 from bdo_toolkit._capture_backend import make_packet_handler
 from bdo_toolkit._capture_backend import iter_pcap_file
 from bdo_toolkit.capture import _EventCollector
-from bdo_toolkit._engine import PacketEngine
+from _support.packets import ItemEngine
 from bdo_toolkit._protocol import EventSpec
 
 
@@ -366,7 +366,7 @@ def test_same_sequence_padding_ack_does_not_trim_following_payload() -> None:
 
 def test_padding_ack_cannot_poison_full_decoder_at_same_sequence() -> None:
     callbacks = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(
             EventSpec(

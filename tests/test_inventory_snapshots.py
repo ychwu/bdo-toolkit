@@ -5,11 +5,12 @@ from dataclasses import replace
 import pytest
 
 from bdo_toolkit._calibration._records import _discover_storage_context_offset
-from bdo_toolkit._engine import PacketEngine, toolkit_event_from_record
+from bdo_toolkit._engine import toolkit_event_from_record
+from _support.packets import ItemEngine
 from bdo_toolkit._protocol import BDOFrame, EventSpec, FlowKey, PacketContext
 
 
-def _segment(engine: PacketEngine, payload: bytes) -> None:
+def _segment(engine: ItemEngine, payload: bytes) -> None:
     engine.process_tcp_segment(
         source_ip="10.0.0.1",
         source_port=8889,
@@ -66,7 +67,7 @@ def _inventory_snapshot(
 
 def _decode(spec: EventSpec, message: bytes):
     decoded = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),

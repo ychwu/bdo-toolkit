@@ -17,13 +17,13 @@ from bdo_toolkit import (
     replay_pcap,
 )
 from bdo_toolkit._capture_backend import import_scapy
-from bdo_toolkit._engine import PacketEngine
+from _support.packets import ItemEngine
 
 
 def test_replay_yields_before_processing_the_next_packet(monkeypatch):
     progress: list[str] = []
 
-    def fake_iter(path: Path, engine: PacketEngine):
+    def fake_iter(path: Path, engine: ItemEngine):
         feed_engine(engine, 1000, loot_preview_frame(7003, 1))
         progress.append("first")
         yield None

@@ -14,7 +14,7 @@ import pytest
 
 from fixture_paths import fixture_path, has_fixture_pcaps
 from bdo_toolkit import load_opcode_profile, replay_pcap
-from bdo_toolkit._framing import TargetMessageScanner
+from _support.packets import decode_message
 from bdo_toolkit._specs import event_specs_from_profile
 from bdo_toolkit._calibration.analysis import assess_frames
 from bdo_toolkit.calibration import (
@@ -293,11 +293,7 @@ def test_storage_layout_is_rediscovered_converted_and_replayed(case, tmp_path):
         "little",
     )
     assert declared_count >= 2
-    decoded = []
-    TargetMessageScanner(
-        lambda event, _message: decoded.append(event),
-        (runtime,),
-    ).scan_standalone(witness.message, witness.context)
+    decoded = decode_message((runtime,), witness.message, witness.context)
     assert len(decoded) == declared_count
     assert [event.record_index for event in decoded] == list(
         range(1, declared_count + 1)
