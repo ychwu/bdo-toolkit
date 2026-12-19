@@ -17,6 +17,7 @@ from _support.packets import feed_engine, make_item_engine
 from bdo_toolkit import EventFilter
 from bdo_toolkit._engine import PacketEngine
 from bdo_toolkit._framing import (
+    FrameMessageDecoder,
     _declared_inventory_snapshot_record_deltas,
     _declared_storage_record_deltas,
 )
@@ -255,6 +256,46 @@ def test_august_storage_layout_decodes_dynamic_count_and_destination():
     assert [event.record_index for event in decoded] == [1, 2]
     assert {event.record_count for event in decoded} == {2}
     assert {event.storage_id for event in decoded} == {0x0020}
+
+
+def _whole_frame(message: bytes) -> BDOFrame:
+    flow = FlowKey("203.0.113.1", 8889, "198.51.100.2", 50000)
+    return BDOFrame(index=0, message=message, stream_sequence=1,
+                    context=PacketContext(timestamp=1000.0, flow=flow))
+
+
+@pytest.mark.parametrize("saved_stride", [None, 221])
+def test_whole_frame_decoder_gives_the_stream_scanner_records(saved_stride):
+    """One decision for both readers: same records from a whole frame."""
+    scanned: list = []
+    spec = replace(_july17_storage_spec(), repeat_stride=saved_stride)
+    engine = PacketEngine(server_ports=(8889,), event_specs=(spec,),
+                          on_event=lambda event, raw: scanned.append(event))
+    feed_engine(engine, 1, _july17_structural_batch())
+    engine.finish()
+    observed: list = []
+    decoder = FrameMessageDecoder((spec,), lambda *seen: observed.append(seen))
+
+    decoded = decoder.decode(_whole_frame(_july17_structural_batch()))
+
+    assert decoded and [replace(event, context=None) for event in decoded] == [
+        replace(event, context=None) for event in scanned
+    ]
+    assert len(observed) == 1 and "decoded" in observed[0]
+
+
+def test_whole_frame_decoder_never_reads_inside_a_frame():
+    spec = _august7_storage_spec()
+    decoder = FrameMessageDecoder((spec,))
+    wrapper = _august7_storage_wrapper()
+    outer = (len(wrapper) + 20).to_bytes(2, "little") + b"\x00\x77\x77" + bytes(15) + wrapper
+
+    assert [event.item_id for event in decoder.decode(_whole_frame(wrapper)) or ()] == [7003, 7004]
+    assert decoder.decode(_whole_frame(outer)) is None
+    # A length the layout does not accept is no target either.
+    short = bytearray(wrapper[:40])
+    short[:2] = (40).to_bytes(2, "little")
+    assert decoder.decode(_whole_frame(bytes(short))) is None
 
 
 @pytest.mark.parametrize("opcode", [0x1111, 0x2222])

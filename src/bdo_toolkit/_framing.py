@@ -524,6 +524,117 @@ class FrameCollectorScanner:
             self._discard_prefix(excess)
 
 
+def _message_length_matches_spec(spec: EventSpec, message_length: int) -> bool:
+    # A structurally self-validating transfer may carry a stride that was
+    # absent from a single-record calibration or changed after a patch.
+    # Let the complete message reach the structural validator.
+    if _supports_structural_record_scan(spec):
+        return True
+    return _configured_message_length_matches_spec(spec, message_length)
+
+
+def _decode_candidates(
+    candidates: tuple[EventSpec, ...],
+    message: bytes,
+    context: PacketContext,
+    stream_sequence: Optional[int],
+    message_observer: Optional[MessageObserver],
+) -> Optional[list[LootEvent]]:
+    """Decode one complete message that these layouts all claim.
+
+    Returns the records of the one layout that proves its geometry, or None
+    when none or more than one does. A storage layout among the candidates
+    is reported to ``message_observer`` as decoded or rejected.
+    """
+    valid_decodes: list[tuple[EventSpec, list[LootEvent]]] = []
+    for spec in candidates:
+        source_context_candidate = None
+        if spec.source_context_offset is not None:
+            source_context_end = spec.source_context_offset + 4
+            source_context_candidate = bytes(
+                message[spec.source_context_offset : source_context_end]
+            )
+
+        decoded_events = TargetMessageScanner._decode_events_from_message(
+            spec=spec,
+            message=message,
+            source_context_candidate=source_context_candidate,
+            context=context,
+            stream_sequence=stream_sequence,
+        )
+        if decoded_events is not None:
+            valid_decodes.append((spec, decoded_events))
+
+    storage_candidate = next(
+        (spec for spec in candidates if spec.label == "INVENTORY_TO_STORAGE"),
+        None,
+    )
+    if storage_candidate is not None and message_observer is not None:
+        storage_decodes = tuple(
+            decoded
+            for decoded in valid_decodes
+            if decoded[0].label == "INVENTORY_TO_STORAGE" and decoded[1]
+        )
+        # A different same-opcode layout that validates uniquely is not
+        # a rejected storage wrapper. It belongs to that other family.
+        if not (valid_decodes and not storage_decodes):
+            decoded_storage = (
+                storage_decodes[0]
+                if len(valid_decodes) == 1 and len(storage_decodes) == 1
+                else None
+            )
+            message_observer(
+                storage_candidate.opcode,
+                len(message),
+                "decoded" if decoded_storage is not None else "rejected",
+                context,
+                stream_sequence,
+            )
+
+    if len(valid_decodes) != 1:
+        return None
+    return valid_decodes[0][1]
+
+
+class FrameMessageDecoder:
+    """Decode target messages from whole frames of the one framer.
+
+    A frame is a candidate when its flag byte and opcode are a layout's
+    signature and its length is one that layout accepts. Nothing inside a
+    frame is searched, so a nested signature is never a message.
+    """
+
+    def __init__(
+        self,
+        event_specs: Iterable[EventSpec],
+        message_observer: Optional[MessageObserver] = None,
+    ) -> None:
+        self._message_observer = message_observer
+        groups: dict[bytes, list[EventSpec]] = {}
+        for spec in event_specs:
+            groups.setdefault(spec.signature, []).append(spec)
+        self._groups = {signature: tuple(specs) for signature, specs in groups.items()}
+
+    def decode(self, frame: BDOFrame) -> Optional[list[LootEvent]]:
+        """The frame's records; None when it is no target or does not decode."""
+        message = frame.message
+        specs = self._groups.get(message[2:5])
+        if specs is None:
+            return None
+        length = len(message)
+        candidates = tuple(
+            spec
+            for spec in specs
+            if spec.min_message_length <= length <= MAX_TARGET_MESSAGE_LENGTH
+            and _message_length_matches_spec(spec, length)
+        )
+        if not candidates:
+            return None
+        return _decode_candidates(
+            candidates, message, frame.context, frame.stream_sequence, self._message_observer
+        )
+
+
 class TargetMessageScanner:
     """Find target BDO messages in a contiguous application byte stream."""
 
@@ -698,65 +809,21 @@ class TargetMessageScanner:
                 else None
             )
 
-            valid_decodes: list[tuple[EventSpec, list[LootEvent]]] = []
-            for _, _, spec in complete_candidates:
-                source_context_candidate = None
-                if spec.source_context_offset is not None:
-                    source_context_end = (
-                        spec.source_context_offset + 4
-                    )
-                    source_context_candidate = bytes(
-                        message[spec.source_context_offset : source_context_end]
-                    )
-
-                decoded_events = self._decode_events_from_message(
-                    spec=spec,
-                    message=message,
-                    source_context_candidate=source_context_candidate,
-                    context=context,
-                    stream_sequence=stream_sequence,
-                )
-                if decoded_events is not None:
-                    valid_decodes.append((spec, decoded_events))
-
-            storage_candidate = next(
-                (
-                    spec
-                    for _, _, spec in complete_candidates
-                    if spec.label == "INVENTORY_TO_STORAGE"
-                ),
-                None,
+            decoded = _decode_candidates(
+                tuple(spec for _, _, spec in complete_candidates),
+                message,
+                context,
+                stream_sequence,
+                self._message_observer,
             )
-            if storage_candidate is not None and self._message_observer is not None:
-                storage_decodes = tuple(
-                    decoded
-                    for decoded in valid_decodes
-                    if decoded[0].label == "INVENTORY_TO_STORAGE" and decoded[1]
-                )
-                # A different same-opcode layout that validates uniquely is not
-                # a rejected storage wrapper. It belongs to that other family.
-                if not (valid_decodes and not storage_decodes):
-                    decoded_storage = (
-                        storage_decodes[0]
-                        if len(valid_decodes) == 1 and len(storage_decodes) == 1
-                        else None
-                    )
-                    self._message_observer(
-                        storage_candidate.opcode,
-                        message_length,
-                        "decoded" if decoded_storage is not None else "rejected",
-                        context,
-                        stream_sequence,
-                    )
-
             # Same-opcode layouts are alternatives, not an order-dependent
             # fallback list.  Decode only when exactly one layout proves its
             # geometry; reject both malformed and genuinely ambiguous frames.
-            if len(valid_decodes) != 1:
+            if decoded is None:
                 self._discard_prefix(message_start + 1)
                 continue
 
-            for event in valid_decodes[0][1]:
+            for event in decoded:
                 self._callback(event, message)
 
             # Consume through the end of the decoded message and continue in
@@ -765,15 +832,10 @@ class TargetMessageScanner:
 
     @staticmethod
     def _message_length_matches_spec(spec: EventSpec, message_length: int) -> bool:
-        # A structurally self-validating transfer may carry a stride that was
-        # absent from a single-record calibration or changed after a patch.
-        # Let the complete message reach the structural validator below.
-        if _supports_structural_record_scan(spec):
-            return True
-        return _configured_message_length_matches_spec(spec, message_length)
+        return _message_length_matches_spec(spec, message_length)
 
+    @staticmethod
     def _decode_events_from_message(
-        self,
         *,
         spec: EventSpec,
         message: bytes,
