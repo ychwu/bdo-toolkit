@@ -32,7 +32,7 @@ def test_replay_yields_before_processing_the_next_packet(monkeypatch):
         yield None
         engine.finish()
 
-    monkeypatch.setattr(capture_module, "iter_pcap_file", fake_iter)
+    monkeypatch.setattr(capture_module, "iter_capture_file", fake_iter)
     events = replay_pcap(
         "unused.pcapng", opcode_profile=JULY17_OPCODE_PROFILE
     )

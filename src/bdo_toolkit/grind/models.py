@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
+from .._core import CoreName
 from ..agris.models import AgrisBalance, AgrisStatus
 from ..events import BDOEvent
 from ..xp.models import XPReading, XPStatus
@@ -59,6 +60,8 @@ class GrindCaptureHealth:
     pcap_interface_dropped: int | None = None
     capture_buffer_bytes: int | None = None
     cleanup_incomplete: bool = False
+    # Which packet-to-frame core produced these counts: "rust" or "python".
+    core: CoreName = "python"
 
     @property
     def capture_is_clean(self) -> bool:

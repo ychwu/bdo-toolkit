@@ -12,13 +12,10 @@ from typing import Any, Callable, Protocol, Self
 
 from ._capture_options import LiveCaptureOptions
 from ._capture_runtime import CaptureEndpoint, CaptureStats, LivePacketCapture, _attach_cleanup_owner
+from ._hub import CALLER_WAIT_SECONDS as CALLER_WAIT_SECONDS
 from .capture import CaptureIntegrityError
 
 
-# The longest wait on the caller's own thread. Deliveries, errors and the end
-# of the session wake it at once; only Ctrl+C may have to wait this long, on
-# Windows with a Python whose lock waits a signal cannot interrupt.
-CALLER_WAIT_SECONDS = 0.25
 # Quiet time that shows no captured packet is still on its way to the decoder.
 # Wall-clock TCP gaps may only be judged after it.
 _QUIET_SECONDS = 0.05

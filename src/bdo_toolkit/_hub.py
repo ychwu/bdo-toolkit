@@ -27,8 +27,12 @@ from threading import Condition
 from typing import Any, Literal
 
 from ._frame_sources import FrameSource, open_frame_source
-from ._observation_session import CALLER_WAIT_SECONDS
 from ._protocol import BDOFrame, FlowKey
+
+# The longest wait on the caller's own thread. Deliveries, errors and the end
+# of the session wake it at once; only Ctrl+C may have to wait this long, on
+# Windows with a Python whose lock waits a signal cannot interrupt.
+CALLER_WAIT_SECONDS = 0.25
 
 type Connection = tuple[FlowKey, int]
 type ModuleState = Literal["waiting", "tracking", "interrupted", "failed"]
@@ -134,6 +138,8 @@ class FrameHub:
         # When the record being dispatched was seen: its packet's capture
         # time, or the owner's clock for a timer that ran without a packet.
         self.observed_at = 0.0
+        # Where the stream resumes after the gap being reported.
+        self.gap_resume = 0
         self._live = live
         self._isolate = isolate
         self._flows: dict[int, FlowKey] = {}
@@ -278,6 +284,7 @@ class FrameHub:
             elif kind is source.gap:
                 self.messages = record.frames_seen
                 self.tcp_gap_resets += 1
+                self.gap_resume = record.resume_sequence
                 self._notify("on_gap", flows[record.generation], record.generation)
             elif kind is source.evicted:
                 self.messages = record.frames_seen

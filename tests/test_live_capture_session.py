@@ -736,7 +736,7 @@ def test_replay_none_keeps_the_unfiltered_offline_contract(monkeypatch):
             pass
 
     monkeypatch.setattr(capture_module, "_EventCollector", FakeCollector)
-    monkeypatch.setattr(capture_module, "iter_pcap_file", lambda path, engine: ())
+    monkeypatch.setattr(capture_module, "iter_capture_file", lambda path, engine: ())
 
     assert list(
         capture_module.replay_pcap(
@@ -1673,7 +1673,7 @@ def test_live_options_use_positive_backend_controls(live_fakes):
 
 def test_idle_gap_service_preserves_already_queued_missing_bytes():
     profile = framing_profile()
-    collector = _EventCollector(server_ports=(8889,), opcode_profile=profile)
+    collector = _EventCollector(server_ports=(8889,), opcode_profile=profile, _live=True)
     session = LiveCaptureSession(opcode_profile=profile)
     session._collector = collector
     message = framing_message(0x1111)
@@ -1698,7 +1698,7 @@ def test_idle_gap_service_preserves_already_queued_missing_bytes():
 
 def test_idle_gap_service_still_expires_a_truly_missing_segment():
     profile = framing_profile()
-    collector = _EventCollector(server_ports=(8889,), opcode_profile=profile)
+    collector = _EventCollector(server_ports=(8889,), opcode_profile=profile, _live=True)
     session = LiveCaptureSession(opcode_profile=profile)
     session._collector = collector
     old_timestamp = time.time() - 10

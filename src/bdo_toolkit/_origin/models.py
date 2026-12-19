@@ -174,16 +174,6 @@ class _PendingDeposit:
 
 
 @dataclass(frozen=True)
-class _StreamSpan:
-    start: int
-    data: bytes
-
-    @property
-    def end(self) -> int:
-        return self.start + len(self.data)
-
-
-@dataclass(frozen=True)
 class _CompanionScan:
     observations: tuple[CompanionObservation, ...]
     complete: bool

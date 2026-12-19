@@ -8,7 +8,10 @@ import pytest
 from bdo_toolkit import BDOEvent, CaptureIntegrityError, EventFilter, LiveCaptureOptions, load_opcode_profile, replay_pcap
 from bdo_toolkit._capture_backend import iter_pcap_file, make_packet_handler
 from bdo_toolkit._capture_runtime import CaptureStats
+from bdo_toolkit._captured_packets import CapturedPacket
 from bdo_toolkit.agris import AgrisBalance, replay_agris
+from bdo_toolkit.agris import _module as agris_module
+from bdo_toolkit.xp import _module as xp_module
 from bdo_toolkit.grind import GrindFeatureError, GrindSession
 from bdo_toolkit.grind import session as module
 from bdo_toolkit.grind import _pipeline as pipeline_module
@@ -113,8 +116,8 @@ def test_replay_parity_all_feature_combinations(profile, tmp_path, xp, agris, fr
 def test_disabled_readers_never_construct_or_discover(profile, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("disabled reader was constructed")
-    monkeypatch.setattr(pipeline_module, "XPTracker", forbidden)
-    monkeypatch.setattr(pipeline_module, "AgrisTracker", forbidden)
+    monkeypatch.setattr(xp_module, "XPTracker", forbidden)
+    monkeypatch.setattr(agris_module, "AgrisTracker", forbidden)
     rows = []
     owner = pipeline(replace(profile, xp=None, agris=None), rows, xp=False, agris=False, gathering=True)
     handler = make_packet_handler(owner)
@@ -132,7 +135,7 @@ def test_enabled_readers_never_search_or_refresh_discovery(profile, monkeypatch)
     def forbidden(*args, **kwargs):
         raise AssertionError("profile recording entered discovery")
     for name in ("_add_family", "_update_family", "_find_candidates", "refresh"):
-        monkeypatch.setattr(pipeline_module.AgrisTracker, name, forbidden)
+        monkeypatch.setattr(agris_module.AgrisTracker, name, forbidden)
     rows = []
     owner = pipeline(profile, rows)
     handler = make_packet_handler(owner)
@@ -170,7 +173,8 @@ def fake(monkeypatch):
             self.running = True
             for p in self.input_packets if self.input_packets is not None else packets(traffic()):
                 try:
-                    self.callback(p)
+                    # The session reads the bytes as captured, undissected.
+                    self.callback(CapturedPacket(1, float(p.time), bytes(p)))
                 except BaseException as exc:
                     self.error = exc
                     break
@@ -189,14 +193,13 @@ def session(profile, **kwargs):
 
 @pytest.mark.parametrize("gathering", [None, True])
 def test_live_one_capture_and_reassembly_deadline_and_clean_stop(profile, fake, monkeypatch, gathering):
-    from bdo_toolkit import _engine
     managers = []
-    original = _engine.FlowManager
-    def factory(**kwargs):
-        result = original(**kwargs)
+    original = pipeline_module.FrameHub
+    def factory(*args, **kwargs):
+        result = original(*args, **kwargs)
         managers.append(result)
         return result
-    monkeypatch.setattr(_engine, "FlowManager", factory)
+    monkeypatch.setattr(pipeline_module, "FrameHub", factory)
     messages = traffic()
     messages[4:4] = [loot_preview_frame(7005, 6), drop(7005, 6, context="0471ee0e")]
     fake[0].input_packets = packets(messages)
@@ -523,7 +526,7 @@ def test_unexpected_decoder_exception_is_not_swallowed(profile, fake, monkeypatc
     failure = ValueError("unexpected bug")
     def broken(*args):
         raise failure
-    monkeypatch.setattr(pipeline_module.XPTracker, "observe", broken)
+    monkeypatch.setattr(xp_module.XPTracker, "observe", broken)
     owner = session(profile, capture_seconds=.02)
     try:
         owner.start()
@@ -590,20 +593,26 @@ def test_partial_prefix_item_hint_cannot_change_optional_framing(profile, tmp_pa
 
 
 @pytest.mark.parametrize("xp,agris", [(False, False), (True, False), (False, True), (True, True)])
-def test_optional_readers_share_one_unhinted_scanner_only_when_enabled(profile, monkeypatch, xp, agris):
-    from bdo_toolkit import _engine
-    original = _engine.FrameCollectorScanner
-    hints = []
+def test_every_reader_combination_shares_one_reassembler_and_framer(profile, monkeypatch, xp, agris):
+    hubs = []
+    original = pipeline_module.FrameHub
     def factory(*args, **kwargs):
-        hints.append("known_opcodes" in kwargs)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(_engine, "FrameCollectorScanner", factory)
-    owner = pipeline(profile, [], xp=xp, agris=agris)
+        hubs.append(original(*args, **kwargs))
+        return hubs[-1]
+    monkeypatch.setattr(pipeline_module, "FrameHub", factory)
+    rows = []
+    owner = pipeline(profile, rows, xp=xp, agris=agris)
     handler = make_packet_handler(owner)
     for packet in packets(traffic()):
         handler(packet)
     owner.finish()
-    assert hints == ([True, False] if xp or agris else [True])
+    assert len(hubs) == 1 and owner.core == hubs[0].core
+    names = [slot.module.name for slot in hubs[0]._slots]
+    assert names[1] == "items" and len(names) == 2 + xp + agris
+    # Receipts need no storage origin search, and ask only for their opcodes.
+    assert owner.collector._tracker is None
+    assert owner.collector.wanted_opcodes == frozenset({0x194A, 0x1643})
+    assert len(rows) == 2 + 3 * xp + 2 * agris
 
 
 def test_standalone_optional_replays_also_reject_missing_fin_tail(profile, tmp_path):

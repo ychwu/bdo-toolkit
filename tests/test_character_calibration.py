@@ -176,7 +176,7 @@ def test_default_replay_reports_unavailable_and_still_returns_other_sections(
 ):
     from bdo_toolkit._item_state import session as module
 
-    monkeypatch.setattr(module, "iter_pcap_file", lambda *args: ())
+    monkeypatch.setattr(module, "iter_capture_file", lambda *args: ())
     profile = tmp_path / "opcodes.local"
     profile.write_bytes(JULY17_OPCODE_PROFILE.read_bytes())
     side = Path(str(profile) + ".characters.json")

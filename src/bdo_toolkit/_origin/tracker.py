@@ -5,8 +5,8 @@ from __future__ import annotations
 import dataclasses
 from collections import deque
 from threading import RLock
-from typing import Callable, Iterable, Optional
-from .._protocol import BDOFrame, FlowKey, MAX_TARGET_MESSAGE_LENGTH, PacketContext
+from typing import Callable, Iterable, Optional, Sequence
+from .._protocol import BDOFrame, FlowKey
 from ..events import BDOEvent
 from ..origin_learning import CompanionObservation, TOKEN_WIDTH
 from ..profiles import OriginCompanionFamily
@@ -22,7 +22,6 @@ from .models import (
     _CompanionScan,
     _PendingDeposit,
     _StagedStorageBatch,
-    _StreamSpan,
 )
 
 
@@ -38,7 +37,6 @@ class DepositOriginTracker:
     MAX_PENDING_OPERATIONS_TOTAL = 4096
     STALE_SECONDS = 2.0
     BACKWARD_WINDOW = 16
-    STREAM_SPAN_HISTORY_LIMIT = 64
     OBSERVATION_HISTORY_LIMIT = 4096
     COMPANION_PAIR_HISTORY_LIMIT = 4096
     RECORD_BOUNDARY_HISTORY_LIMIT = 4096
@@ -93,7 +91,10 @@ class DepositOriginTracker:
         }
         self._storage_delta_opcodes.update(storage_delta_opcodes)
         self._recent: dict[FlowKey, deque[BDOFrame]] = {}
-        self._stream_spans: dict[FlowKey, deque[_StreamSpan]] = {}
+        # Frames an open operation may still read, by stream position.
+        # ``release_frames`` keeps at most LOOKAHEAD_FRAMES per operation,
+        # so at most LOOKAHEAD_FRAMES * MAX_PENDING_OPERATIONS_PER_FLOW.
+        self._frames: dict[FlowKey, dict[int, bytes]] = {}
         self._pending: list[_PendingDeposit] = []
         self._staged_neutral_batches: dict[
             tuple[
@@ -132,47 +133,71 @@ class DepositOriginTracker:
 
     # --- frame stream ---
 
-    def observe_stream(self, data: bytes, context: PacketContext) -> None:
-        """Observe reassembled bytes as one serialized tracker operation."""
+    def begin_frames(self, frames: Sequence[BDOFrame]) -> None:
+        """Take one connection's newly framed messages, before any is decoded.
+
+        The frames of one reassembled chunk arrive together, so an open
+        operation can read every message after it at once, and one
+        registered while they are decoded finds the messages behind it.
+        Follow with ``observe_frame`` for each and then ``release_frames``.
+        """
+        if not frames:
+            return
         with self._state_lock:
-            self._observe_stream_locked(data, context)
+            self._begin_frames_locked(frames)
         self._drain_outbox()
 
-    def _observe_stream_locked(self, data: bytes, context: PacketContext) -> None:
-        """Retain raw reassembled bytes for alignment-independent correlation.
-
-        The generic frame tap can begin in the middle of an application frame
-        when live capture starts on an established TCP connection. Target
-        opcodes can still resynchronize in that situation, so worker evidence
-        must not depend exclusively on the generic tap finding a boundary.
-        """
-        if not data or context.stream_start is None:
+    def _begin_frames_locked(self, frames: Sequence[BDOFrame]) -> None:
+        last = frames[-1]
+        flow = last.context.flow
+        buffered = self._frames.setdefault(flow, {})
+        for frame in frames:
+            if frame.stream_sequence is not None:
+                buffered[frame.stream_sequence] = frame.message
+        if not self._pending or last.stream_sequence is None:
             return
-        span = _StreamSpan(context.stream_start, bytes(data))
-        window = self._stream_spans.setdefault(
-            context.flow,
-            deque(maxlen=self.STREAM_SPAN_HISTORY_LIMIT),
-        )
-        window.append(span)
-
-        if not self._pending:
-            return
+        end = last.stream_sequence + len(last.message)
+        timestamp = last.context.timestamp
         still: list[_PendingDeposit] = []
         for pending in self._pending:
             if pending.finalized:
                 continue
-            if pending.flow != context.flow:
+            if pending.flow != flow:
                 still.append(pending)
                 continue
-            if pending.end_sequence is not None and span.end <= pending.end_sequence:
+            if pending.end_sequence is not None and end <= pending.end_sequence:
                 still.append(pending)
                 continue
-            if context.timestamp - pending.timestamp > self.STALE_SECONDS:
+            if timestamp - pending.timestamp > self.STALE_SECONDS:
                 self._close_pending(pending)
                 continue
             if not self._resolve_companions(pending):
                 still.append(pending)
         self._pending = still
+
+    def release_frames(self, flow: FlowKey) -> None:
+        """Drop the buffered frames no open operation can still read."""
+        with self._state_lock:
+            buffered = self._frames.get(flow)
+            if not buffered:
+                return
+            keep: set[int] = set()
+            for pending in self._pending:
+                position = pending.end_sequence
+                if pending.finalized or pending.flow != flow or position is None:
+                    continue
+                for _ in range(self.LOOKAHEAD_FRAMES):
+                    message = buffered.get(position)
+                    if message is None:
+                        break
+                    keep.add(position)
+                    position += len(message)
+            if not keep:
+                del self._frames[flow]
+            elif len(keep) < len(buffered):
+                self._frames[flow] = {
+                    start: message for start, message in buffered.items() if start in keep
+                }
 
     def observe_frame(self, frame: BDOFrame) -> None:
         """Observe one generic frame as one serialized tracker operation."""
@@ -528,45 +553,22 @@ class DepositOriginTracker:
     # --- anchored structural companion scan ---
 
 
+    def _frame_at(self, flow: FlowKey, start: int) -> Optional[bytes]:
+        """The whole message that starts at stream position ``start``."""
+        message = self._frames.get(flow, {}).get(start)
+        if message is None:
+            # A caller that only observed frames one by one.
+            for frame in reversed(self._recent.get(flow, ())):
+                if frame.stream_sequence == start:
+                    return frame.message
+        return message
+
     def _read_span(self, flow: FlowKey, start: int, length: int) -> Optional[bytes]:
-        """Read stream bytes ``[start, start + length)`` from frame spans."""
-        if length <= 0:
+        """Read the message at ``[start, start + length)`` from buffered frames."""
+        message = self._frame_at(flow, start)
+        if message is None or len(message) != length:
             return None
-        output = bytearray()
-        position = start
-        remaining = length
-        while remaining > 0:
-            source_start = None
-            source_data = None
-            # Prefer raw reassembled spans. Iterate newest-first so an overlap
-            # or standalone retransmission cannot shadow newer contiguous data.
-            for span in reversed(self._stream_spans.get(flow, ())):
-                offset = position - span.start
-                if 0 <= offset < len(span.data):
-                    source_start = span.start
-                    source_data = span.data
-                    break
-            if source_data is None:
-                # Unit-level callers and older integrations may only provide
-                # generic frames; retain that compatible fallback.
-                for frame in reversed(self._recent.get(flow, ())):
-                    if frame.stream_sequence is None:
-                        continue
-                    offset = position - frame.stream_sequence
-                    if 0 <= offset < len(frame.message):
-                        source_start = frame.stream_sequence
-                        source_data = frame.message
-                        break
-            if source_data is None or source_start is None:
-                return None
-            offset = position - source_start
-            chunk = source_data[offset : offset + remaining]
-            if not chunk:
-                return None
-            output += chunk
-            position += len(chunk)
-            remaining -= len(chunk)
-        return bytes(output)
+        return message
 
     def _scan_companions_after(
         self,
@@ -595,23 +597,10 @@ class DepositOriginTracker:
         ] = {}
         immediate: set[tuple[int, int, int, int, int]] = set()
         for message_index in range(self.LOOKAHEAD_FRAMES):
-            header = self._read_span(pending.flow, position, 5)
-            if header is None:
-                return _CompanionScan(
-                    tuple(observations.values()),
-                    False,
-                    frozenset(immediate),
-                    frozenset(awaiting_storage_boundaries),
-                )
-            length = int.from_bytes(header[0:2], "little")
-            if not 5 <= length <= MAX_TARGET_MESSAGE_LENGTH:
-                return _CompanionScan(
-                    tuple(observations.values()),
-                    True,
-                    frozenset(immediate),
-                    frozenset(awaiting_storage_boundaries),
-                )
-            message = self._read_span(pending.flow, position, length)
+            # Frames follow each other without a hole; the next one has not
+            # arrived, or bytes were lost, when none starts here.
+            message = self._frame_at(pending.flow, position)
+            length = len(message) if message is not None else 0
             if message is None:
                 return _CompanionScan(
                     tuple(observations.values()),
@@ -1030,7 +1019,7 @@ class DepositOriginTracker:
         # releases closed-flow bytes without changing any retained evidence.
         self._discovery.clear()
         self._recent.pop(flow, None)
-        self._stream_spans.pop(flow, None)
+        self._frames.pop(flow, None)
         self._manual._purge_manual_flow_locked(flow)
 
         self._family_chain_order = deque(
@@ -1107,7 +1096,7 @@ class DepositOriginTracker:
             self._close_pending(deposit)
         self._discovery.clear()
         self._recent.clear()
-        self._stream_spans.clear()
+        self._frames.clear()
         self._manual.clear()
         self._family_chains.clear()
         self._family_chain_order.clear()

@@ -7,6 +7,7 @@ the adapter and runs the sniff loop, but hands over the captured bytes.
 
 from __future__ import annotations
 
+import socket
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -16,6 +17,8 @@ from ._capture_backend import import_scapy
 
 # pcap link type of Ethernet; scapy's writers assume it for unknown layers.
 _ETHERNET = 1
+# pcap link type of a packet that starts at its IP header.
+RAW_IP_LINK_TYPE = 101
 
 
 class CapturedPacket:
@@ -31,6 +34,27 @@ class CapturedPacket:
         self.loss_mark = 0
         # Scapy's sniff loop sets this on everything it delivers.
         self.sniffed_on: object = None
+
+
+def segment_packet(*, source_ip: str, source_port: int, destination_ip: str,
+                   destination_port: int, sequence: int, payload: bytes,
+                   syn: bool = False, rst: bool = False, fin: bool = False) -> bytes:
+    """One TCP segment as the raw IPv4 packet a capture would hold.
+
+    For callers that have a segment and no captured packet; the hub is fed
+    captured bytes only. Checksums stay zero: nothing here verifies them.
+    """
+    total = 40 + len(payload)
+    if total > 0xFFFF:
+        raise ValueError("a TCP segment must fit one IPv4 packet")
+    flags = (0x02 if syn else 0) | (0x04 if rst else 0) | (0x01 if fin else 0) | 0x10
+    return b"".join((
+        b"\x45\x00", total.to_bytes(2, "big"), b"\x00\x00\x40\x00\x40\x06\x00\x00",
+        socket.inet_aton(source_ip), socket.inet_aton(destination_ip),
+        source_port.to_bytes(2, "big"), destination_port.to_bytes(2, "big"),
+        (sequence & 0xFFFFFFFF).to_bytes(4, "big"), b"\x00\x00\x00\x00",
+        b"\x50", flags.to_bytes(1, "big"), b"\xff\xff\x00\x00\x00\x00", payload,
+    ))
 
 
 def dissect(link_type: int, data: bytes) -> Any:

@@ -341,9 +341,12 @@ def test_nested_inventory_cannot_anchor_eight_top_level_storage_towns(
     assert collector.decoder_health.storage_status == "compatible"
 
 
-def test_exact_adjacent_inventory_pair_recovers_without_generic_boundary(
+@pytest.mark.parametrize("following", (b"", b"\x09\x00\x00\x77\x77abcd"))
+def test_message_after_an_unsynchronised_start_waits_for_the_next_frame(
     tmp_path,
+    following: bytes,
 ) -> None:
+    """One framer decides the boundaries; a target signature alone is none."""
     collector = _EventCollector(
         server_ports=(8889,),
         event_filter=EventFilter.all(),
@@ -351,60 +354,12 @@ def test_exact_adjacent_inventory_pair_recovers_without_generic_boundary(
     )
     message = _inventory_snapshot_message()
 
-    collector._handle_record(_inventory_snapshot_record(1000), message)
-    assert list(collector.drain_events()) == []
+    # The capture starts inside a message, then one whole message arrives.
+    _feed(collector, message[30:] + message + following + message[:50])
 
-    collector._handle_record(_inventory_snapshot_record(1261), message)
-    events = list(collector.drain_events())
-    assert [event.event_type for event in events] == [
-        "inventory_snapshot",
-        "inventory_snapshot",
-    ]
-
-
-def test_inventory_pair_recovery_does_not_cross_flow_generation_or_close(
-    tmp_path,
-) -> None:
-    collector = _EventCollector(
-        server_ports=(8889,),
-        event_filter=EventFilter.all(),
-        opcode_profile=_write_storage_profile(tmp_path, include_inventory=True),
-    )
-    message = _inventory_snapshot_message()
-    first = _inventory_snapshot_record(1000, flow_generation=1)
-
-    collector._handle_record(first, message)
-    collector._handle_record(
-        _inventory_snapshot_record(1261, flow_generation=2),
-        message,
-    )
-    collector._close_flow(first.context.flow)
-    collector._handle_record(
-        _inventory_snapshot_record(1261, flow_generation=1),
-        message,
-    )
-
-    assert list(collector.drain_events()) == []
-    collector.finalize()
-    assert not collector._inventory_boundary_states
-
-
-def test_pending_inventory_boundary_state_is_bounded(tmp_path) -> None:
-    collector = _EventCollector(
-        server_ports=(8889,),
-        event_filter=EventFilter.all(),
-        opcode_profile=_write_storage_profile(tmp_path, include_inventory=True),
-    )
-    message = _inventory_snapshot_message()
-
-    for index in range(80):
-        collector._handle_record(
-            _inventory_snapshot_record(1000, destination_port=51000 + index),
-            message,
-        )
-
-    assert len(collector._inventory_boundary_states) == 64
-    assert list(collector.drain_events()) == []
+    events = [event.event_type for event in collector.drain_events()]
+    assert events == (["inventory_snapshot"] if following else [])
+    assert collector.duplicate_frames == 0
 
 
 @pytest.mark.parametrize(

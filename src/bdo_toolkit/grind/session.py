@@ -1,9 +1,9 @@
 """Profile-based grind observations on one passive capture pipeline."""
 from pathlib import Path
 
-from .._capture_backend import make_packet_handler, open_packet_writer
 from .._capture_options import LiveCaptureOptions
 from .._capture_runtime import LivePacketCapture
+from .._captured_packets import CapturedPacket, open_captured_packet_writer
 from .._observation_session import ObservationSession
 from ..profiles import OpcodeProfile
 from ._pipeline import GrindPipeline
@@ -33,9 +33,14 @@ class GrindSession(ObservationSession[GrindEvent, GrindStatus]):
         self._pipeline = pipeline
         super().__init__(label="Grind", snapshot=pipeline.snapshot, manager=pipeline,
             refresh=lambda now: None, live_options=options, capture_seconds=capture_seconds,
-            save_pcap=save_pcap, capture_factory=lambda **kw: LivePacketCapture(**kw),
-            handler_factory=lambda manager: make_packet_handler(manager),
-            writer_factory=lambda path: open_packet_writer(path))
+            save_pcap=save_pcap,
+            capture_factory=lambda **kw: LivePacketCapture(captured_bytes=True, **kw),
+            handler_factory=lambda manager: self._feed,
+            writer_factory=lambda path: open_captured_packet_writer(path))
+
+    def _feed(self, packet: object) -> None:
+        assert isinstance(packet, CapturedPacket)
+        self._pipeline.feed(packet.link_type, packet.timestamp, packet.data)
 
     @property
     def status(self) -> GrindStatus:
@@ -53,4 +58,4 @@ class GrindSession(ObservationSession[GrindEvent, GrindStatus]):
                 pcap_received=self._stats.received, pcap_dropped=self._stats.dropped,
                 pcap_interface_dropped=self._stats.interface_dropped,
                 capture_buffer_bytes=self._stats.capture_buffer_bytes,
-                cleanup_incomplete=self._cleanup_incomplete)
+                cleanup_incomplete=self._cleanup_incomplete, core=self._pipeline.core)
