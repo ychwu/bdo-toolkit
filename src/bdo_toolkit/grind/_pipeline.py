@@ -30,6 +30,7 @@ class GrindPipeline:
         self._publish = publish
         self._failed: set[str] = set()
         self._finishing = False
+        self._live = live
         # No tracker construction or discovery work for disabled features.
         self.xp = XPTracker(xp_layout(profile), publish) if track_xp else None
         self.agris = (AgrisTracker(expected_maximum_points=expected_maximum_points,
@@ -115,6 +116,14 @@ class GrindPipeline:
         self.engine.process_tcp_segment(source_ip=source_ip, source_port=source_port,
             destination_ip=destination_ip, destination_port=destination_port, sequence=sequence,
             payload=payload, timestamp=timestamp, syn=syn, rst=rst, fin=fin)
+        if self._live:
+            # A live gap otherwise expires only when the session finds the
+            # wire quiet, which never happens under steady traffic. Packets
+            # arrive in capture order, so this packet's own capture time
+            # proves a deadline passed on the wire; a backlog read late
+            # proves nothing more than that. Only deadlines already due at
+            # that time are acted on.
+            self.engine.service_gaps(timestamp)
         self._check_loss()
 
     def service_gaps(self, now: float) -> int:

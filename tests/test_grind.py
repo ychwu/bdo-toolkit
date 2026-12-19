@@ -316,6 +316,81 @@ def test_gap_and_flow_eviction_are_shared_failures(profile):
     assert owner.evictions == 1
 
 
+def busy_stream(spacing, seconds=6.0, *, start=None, lost=3, late=None):
+    """A connection with a packet every ``spacing`` seconds and one segment missing.
+
+    ``late`` sends the missing segment that many seconds after the hole
+    opened. Returns the packets and the capture time of the first packet
+    behind the hole.
+    """
+    count = round(seconds / spacing)
+    messages = [xp_frame(100 + step).message if step % 2 else drop(7003 + step % 3, 1) for step in range(count)]
+    pkts = packets(messages)
+    start = pkts[0].time if start is None else start
+    for index, item in enumerate(pkts):
+        item.time = start + index * spacing
+    missing = pkts.pop(lost)
+    lost_at = float(pkts[lost].time)
+    if late is not None:
+        position = next(index for index, item in enumerate(pkts) if item.time > lost_at + late)
+        missing.time = (float(pkts[position - 1].time) + float(pkts[position].time)) / 2
+        pkts.insert(position, missing)
+    return pkts, lost_at
+
+
+@pytest.mark.parametrize("spacing", [0.2, 0.04, 0.01])
+def test_a_lost_packet_ends_a_live_pipeline_while_traffic_keeps_flowing(profile, spacing):
+    # Nobody calls service_gaps: the wire is never quiet.
+    output = []
+    owner = pipeline(profile, output, agris=False, live=True)
+    handler = make_packet_handler(owner)
+    pkts, lost_at = busy_stream(spacing)
+    failed_at = None
+    for item in pkts:
+        try:
+            handler(item)
+        except CaptureIntegrityError as exc:
+            assert "TCP gap" in str(exc)
+            failed_at = float(item.time)
+            break
+    assert failed_at is not None and owner.tcp_gap_resets == 1
+    assert lost_at + 1.5 - 1e-6 <= failed_at <= lost_at + 1.5 + spacing + 1e-6
+    # Only what came before the hole was delivered.
+    assert len(output) == 2
+
+
+def test_a_late_retransmission_in_a_live_backlog_fills_the_hole(profile):
+    output = []
+    owner = pipeline(profile, output, agris=False, live=True)
+    handler = make_packet_handler(owner)
+    pkts, _ = busy_stream(0.04, late=1.4)
+    for item in pkts:
+        handler(item)
+    assert owner.tcp_gap_resets == 0
+    readings = [item for item in output if isinstance(item, XPReading)]
+    # Every message arrives, the late one included.
+    assert len(readings) == 75 and len(output) == 150
+    owner.finish()
+
+
+@pytest.mark.parametrize("spacing", [0.04, 0.01])
+def test_a_live_grind_session_fails_at_the_gap_instead_of_freezing(profile, fake, spacing):
+    # Capture times a minute ahead of the wall clock: no idle timer can help.
+    pkts, _ = busy_stream(spacing, start=time.time() + 60)
+    fake[0].input_packets = pkts
+    owner = session(profile)
+    try:
+        owner.start()
+    except CaptureIntegrityError:
+        pass
+    wait_stopped(owner)
+    with pytest.raises(CaptureIntegrityError, match="TCP gap"):
+        owner.poll(0)
+    assert owner.status.status == "invalid" and owner.health.tcp_gap_resets == 1
+    with pytest.raises(CaptureIntegrityError, match="TCP gap"):
+        owner.stop()
+
+
 @pytest.mark.parametrize("ordering", ["reordered", "no-syn", "coalesced"])
 def test_transport_boundaries_keep_domain_results(profile, tmp_path, ordering):
     from scapy.all import wrpcap
