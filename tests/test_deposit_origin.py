@@ -2725,3 +2725,136 @@ def test_origin_observer_receives_worker_evidence_independently_of_event_filter(
     assert observation.companion_opcodes == (0x1A59, 0x155E)
     assert observation.companion_lengths == (64, 30)
     assert observation.stream_sequence == 1000
+
+
+# The search on buffered frames (capture hub, step 4 part 3a) -------------------
+
+
+def _filler(opcode=0x7777, length=40):
+    message = bytearray(length)
+    message[0:2] = length.to_bytes(2, "little")
+    message[3:5] = opcode.to_bytes(2, "little")
+    return bytes(message)
+
+
+def _collect_timed(profile, segments, *, checkpoints=()):
+    """Feed ``(stream offset, payload, timestamp)`` segments after a SYN.
+
+    Returns the events, and whether origin still held an open operation
+    after each segment whose index is in ``checkpoints``.
+    """
+    collector = _EventCollector(server_ports=(8889,), opcode_profile=profile)
+    events, seen = [], {}
+    address = dict(source_ip=FLOW.source_ip, source_port=FLOW.source_port,
+                   destination_ip=FLOW.destination_ip, destination_port=FLOW.destination_port)
+    collector.engine.process_tcp_segment(**address, sequence=999, payload=b"",
+                                         timestamp=segments[0][2], syn=True)
+    for index, (offset, payload, timestamp) in enumerate(segments):
+        collector.engine.process_tcp_segment(**address, sequence=1000 + offset, payload=payload,
+                                             timestamp=timestamp)
+        events.extend(collector.drain_events())
+        if index in checkpoints:
+            seen[index] = collector._tracker.has_pending()
+    collector.engine.finish()
+    collector.finalize()
+    events.extend(collector.drain_events())
+    return events, seen
+
+
+def _cut(stream, size, timestamp=1000.0, step=0.0001):
+    return [(start, stream[start:start + size], timestamp + step * index)
+            for index, start in enumerate(range(0, len(stream), size))]
+
+
+def test_operations_on_one_connection_close_in_stream_order_however_the_burst_is_cut():
+    # A login burst: large storage messages, each spread over many segments,
+    # with other traffic between them. Through v1.2.3 the search read a copy
+    # of the last 64 chunks and lost bytes inside its own lookahead, so the
+    # order of the events depended on how the stream was cut.
+    stream = _filler() * 3
+    expected = []
+    for index in range(6):
+        records = tuple((7100 + index * 50 + row, row + 1) for row in range(40))
+        stream += _july17_unknown_operation_storage(records, token=bytes([0x41 + index]) * 8)
+        expected.extend(item_id for item_id, _quantity in records)
+        stream += b"".join(_filler() for _ in range(5))
+    stream += b"".join(_filler() for _ in range(40))
+
+    whole, _ = _collect_timed(JULY17_OPCODE_PROFILE, [(0, stream, 1000.0)])
+    assert [event.item_id for event in whole] == expected
+    assert {event.source for event in whole} == {None}
+    for size in (1460, 536, 97):
+        cut, _ = _collect_timed(JULY17_OPCODE_PROFILE, _cut(stream, size))
+        assert [(event.event_type, event.item_id, event.quantity, event.source) for event in cut] == [
+            (event.event_type, event.item_id, event.quantity, event.source) for event in whole
+        ]
+
+
+def test_a_segment_that_completes_no_message_does_not_run_the_stale_check():
+    # Known deviation: the two second limit is checked when a message
+    # arrives. Bytes that complete no message are not visible to the search.
+    token = bytes.fromhex("3141592653589793")
+    opening = _filler() * 3
+    storage = _july17_unknown_operation_storage(((4607, 1),), token=token)
+    late = _filler(length=200)
+    start = len(opening) + len(storage)
+    events, pending = _collect_timed(
+        JULY17_OPCODE_PROFILE,
+        [(0, opening + storage, 1000.0),
+         (start, late[:120], 1003.0),
+         (start + 120, late[120:], 1003.1)],
+        checkpoints=(0, 1, 2),
+    )
+    assert pending == {0: True, 1: True, 2: False}
+    assert [(event.item_id, event.source) for event in events] == [(4607, None)]
+
+
+def test_two_chunks_released_by_one_packet_are_searched_as_one():
+    # Known deviation: the compiled core gives every frame released by one
+    # packet that packet's time, so two chunks cannot be told apart. The
+    # worker proof is in the chunk that arrived first and was held.
+    token = bytes.fromhex("3141592653589793")
+    storage = _july17_unknown_operation_storage(((4607, 1),), token=token)
+    companions = b"".join(_current_companions(token))
+    opening = _filler() * 3
+    events, pending = _collect_timed(
+        JULY17_OPCODE_PROFILE,
+        [(0, opening, 1000.0),
+         (len(opening) + len(storage), companions, 1000.0),
+         (len(opening), storage, 1000.0)],
+        checkpoints=(1, 2),
+    )
+    assert pending == {1: False, 2: False}
+    assert [(event.item_id, event.source) for event in events] == [(4607, "Worker Production")]
+
+
+def test_a_cut_first_message_can_be_misframed_by_a_chain_inside_it():
+    # Known weakness of the one framer, kept as the case for the open work on
+    # synchronising at a stream start: before the first proven boundary it
+    # takes two consecutive frame-shaped spans as messages, even after a
+    # SYN. These instance bytes form such a chain inside the first segment.
+    # Through v1.2.3 the item scanner synchronised on the profile opcode.
+    records = tuple((7100 + row, row + 1) for row in range(5))
+    stream = _july17_unknown_operation_storage(records) + _filler() * 45
+    whole, _ = _collect_timed(JULY17_OPCODE_PROFILE, [(0, stream, 1000.0)])
+    assert [event.item_id for event in whole] == [item_id for item_id, _quantity in records]
+    cut, _ = _collect_timed(JULY17_OPCODE_PROFILE, _cut(stream, 536))
+    assert cut == []
+
+
+def test_a_missing_message_inside_the_lookahead_reads_as_not_yet_arrived():
+    # Known deviation: the search does not read past a hole in the buffered
+    # frames, so proof behind it is not used.
+    emitted = []
+    tracker = _tracker(emitted)
+    delta, first, second = _worker_chain()
+    behind = replace(second, stream_sequence=second.stream_sequence + 40)
+    tracker.begin_frames([delta, first, behind])
+    for frame in (delta, first, behind):
+        tracker.observe_frame(frame)
+        if frame is delta:
+            tracker.register(_storage_event(seq=1000, timestamp=1000.0, message_length=80))
+    tracker.release_frames(FLOW)
+    assert not emitted and tracker.has_pending()
+    tracker.finalize_all()
+    assert [event.source for event in emitted] == [None]
