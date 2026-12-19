@@ -976,6 +976,11 @@ class DepositOriginTracker:
 
     # --- flushing ---
 
+    def has_pending(self) -> bool:
+        """Is any storage event still held for evidence?"""
+        with self._state_lock:
+            return bool(self._pending) or bool(self._staged_neutral_batches)
+
     def flush_stale(self, now: float) -> None:
         """Finalize expired evidence without racing producer-side mutation."""
         with self._state_lock:

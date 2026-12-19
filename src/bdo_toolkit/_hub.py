@@ -140,7 +140,7 @@ class FrameHub:
         self.observed_at = 0.0
         # Where the stream resumes after the gap being reported.
         self.gap_resume = 0
-        self._live = live
+        self._live = self.live = live
         self._isolate = isolate
         self._flows: dict[int, FlowKey] = {}
         self._slots: tuple[ModuleSlot, ...] = ()

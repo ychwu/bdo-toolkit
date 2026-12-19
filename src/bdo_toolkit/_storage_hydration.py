@@ -158,6 +158,10 @@ class StorageHydrationTracker:
                     self._flush_key_locked(key)
         self._drain_outbox()
 
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._bursts) or bool(self._inventory_anchor)
+
     def flush_stale(self, now: float) -> None:
         with self._lock:
             stale = tuple(

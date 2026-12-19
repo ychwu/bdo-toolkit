@@ -314,6 +314,7 @@ class _EventCollector:
         _profile_authority: Optional[_ProfileAuthority] = None,
         _live: bool = False,
         _hub: Optional[FrameHub] = None,
+        _attach: bool = True,
     ) -> None:
         if _profile_authority is not None:
             if opcode_profile is not None:
@@ -397,14 +398,17 @@ class _EventCollector:
         self._batch_key: Optional[_BatchKey] = None
         self._hub: Optional[FrameHub] = None
         self.module = _ItemModule(self)
-        if _hub is None:
-            _hub = FrameHub(
-                server_ports,
-                live=_live,
-                idle_seconds=_ITEM_FLOW_IDLE_SECONDS if _live else None,
-            )
-        _hub.attach(self.module)
-        self.engine = _ItemEngine(self, _hub)
+        if _attach:
+            if _hub is None:
+                _hub = FrameHub(
+                    server_ports,
+                    live=_live,
+                    idle_seconds=_ITEM_FLOW_IDLE_SECONDS if _live else None,
+                )
+            _hub.attach(self.module)
+            self.engine = _ItemEngine(self, _hub)
+        # Otherwise a module of a shared hub owns this collector and feeds
+        # ``self.module`` itself.
         self._preflight_done = False
         if preflight:
             self.preflight()
@@ -789,6 +793,12 @@ class _EventCollector:
         """Yield and remove all currently delivered events."""
         while self._events:
             yield self._events.popleft()
+
+    def holds_events(self) -> bool:
+        """Is any storage event waiting for origin or hydration evidence?"""
+        return (
+            self._tracker is not None and self._tracker.has_pending()
+        ) or self._hydration.has_pending()
 
     def flush_stale(self, now: float) -> None:
         if self._tracker is not None:
