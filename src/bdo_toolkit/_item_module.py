@@ -85,8 +85,8 @@ class SharedItemModule(SharedModule[BDOEvent]):
         super().attached(hub, {})
 
     def adopt(self, reader: ModuleReader[BDOEvent], cause: BreakCause, reason: str, previous: object,
-              observed_at: float) -> None:
-        super().adopt(reader, cause, reason, previous, observed_at)
+              connection: Connection | None, observed_at: float) -> None:
+        super().adopt(reader, cause, reason, previous, connection, observed_at)
         # State added up before the break is not this module's to vouch for.
         self._unreliable_since = observed_at
 
@@ -172,6 +172,13 @@ class SharedItemModule(SharedModule[BDOEvent]):
         if self._owned:
             self._owned.clear()
             self._break("packet_loss", reason)
+
+    def break_now(self, cause: BreakCause, reason: str) -> None:
+        # Whatever is held belongs to before the break.
+        self._collector.finalize()
+        self._settle()
+        self._owned.clear()
+        self._break(cause, reason)
 
     def on_tick(self, now: float) -> None:
         self._inner.on_tick(now)

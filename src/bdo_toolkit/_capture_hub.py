@@ -120,6 +120,11 @@ class CaptureHub(HubSession[None, None]):
         self._between(action)
 
     @property
+    def ended(self) -> bool:
+        """The decode thread has finished; nothing can be attached any more."""
+        return self._ended
+
+    @property
     def frames(self) -> FrameHub:
         """The frame hub; only for use inside ``between_packets``."""
         return self._hub

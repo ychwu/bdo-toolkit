@@ -587,6 +587,16 @@ class SharedModule[R](HubModule):
             self.reader.notice(ModuleInterrupted(self.name, cause, reason, self.hub.observed_at, self._previous))
         self.restart()
 
+    def break_now(self, cause: BreakCause, reason: str) -> None:
+        """A break decided by the owner, not seen in the stream."""
+        self.interrupt(cause, reason)
+
+    @property
+    def broken(self) -> tuple[BreakCause, str, Any, Connection | None]:
+        """The break the module is in: cause, reason, the last status, and
+        the connection its readings came from."""
+        return self._cause, self._reason or "", self._previous, self._connection
+
     # For the hub and its owner --------------------------------------------
 
     def attached(self, hub: FrameHub, flows: Mapping[int, FlowKey]) -> None:
@@ -611,13 +621,14 @@ class SharedModule[R](HubModule):
         self._handed_over = True
 
     def adopt(self, reader: ModuleReader[R], cause: BreakCause, reason: str, previous: Any,
-              observed_at: float) -> None:
+              connection: Connection | None, observed_at: float) -> None:
         """Before attachment: continue ``reader`` from inside a reported break.
 
         The first reading sends ``ModuleResumed`` for ``cause``.
         """
         self.reader = reader
         self._state, self._reason, self._cause, self._previous = "interrupted", reason, cause, previous
+        self._connection = connection
         self._status = ModuleStatus("interrupted", reason, None, previous)
 
     @property

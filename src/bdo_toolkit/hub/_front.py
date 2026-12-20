@@ -159,6 +159,9 @@ class FeatureHandle[R]:
         # The status while no module is attached: waiting for a profile
         # that serves the feature, or closed.
         self._parked: ModuleStatus | None = None
+        # The break a waiting feature is in: cause, reason, last status,
+        # and the connection its readings came from.
+        self._break: tuple[BreakCause, str, Any, Any] = ("profile_changed", "", None, None)
         self._closed = False
 
     def __repr__(self) -> str:
@@ -291,6 +294,58 @@ class CaptureHub:
             self._wake()
 
         self._hub.between_packets(close)
+
+    # The profile ----------------------------------------------------------
+
+    def set_profile(self, profile: str | Path | OpcodeProfile) -> None:
+        """Use another opcode profile from the next packet on.
+
+        The capture stays open. Every feature that reads the profile starts
+        again on the new one: its handle receives ``ModuleInterrupted`` with
+        the cause ``profile_changed`` and, at its next reliable starting
+        point, ``ModuleResumed``. Raw is not interrupted. A feature the new
+        profile cannot serve waits, with the reason in its status, and
+        resumes when a later profile serves it. Raises, and changes nothing,
+        only when the profile itself is invalid. The ports stay as they are.
+        """
+        new = _loaded(profile)
+        if new is None:
+            raise TypeError("profile must be a path or an OpcodeProfile")
+
+        def swap() -> None:
+            self._profile = new
+            if self._hub.ended:
+                return
+            for handle in list(self._handles):
+                if handle._uses_profile:
+                    self._restart(handle, new, "profile_changed", "the opcode profile was changed")
+
+        self._hub.between_packets(swap)
+
+    def _restart(self, handle: FeatureHandle[Any], profile: OpcodeProfile, cause: BreakCause,
+                 reason: str) -> None:
+        """Replace a feature's module behind its handle; nothing is carried over."""
+        frames = self._hub.frames
+        reader = handle._reader
+        assert reader is not None
+        if handle._parked is None:
+            old = handle._module
+            assert old is not None
+            if old.status.state == "failed":
+                return
+            old.break_now(cause, reason)
+            handle._break = old.broken
+            old.hand_over()
+            frames.remove(old)
+        try:
+            module = handle._make(profile)
+        except ProfileError as exc:
+            handle._parked = ModuleStatus("waiting", f"the profile cannot serve {handle.feature}: {exc}",
+                                          None, handle._break[2])
+            return
+        module.adopt(reader, *handle._break, frames.observed_at)
+        handle._module, handle._parked = module, None
+        self._hub._attach(module)
 
     def _ended(self, error: BaseException | None) -> None:
         # The attached modules have been told; these have none to tell them.

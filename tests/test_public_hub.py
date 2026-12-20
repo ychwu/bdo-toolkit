@@ -430,3 +430,180 @@ def test_the_public_names_are_exported() -> None:
                                 "ModuleInterrupted", "ModuleResumed", "ModuleStatus", "replay"}
     for name in hub.__all__:
         assert getattr(hub, name) is not None
+
+
+# Changing the profile -------------------------------------------------------------
+
+
+def test_a_profile_change_restarts_the_features_that_read_it(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    raw, xp_handle, items = shared.raw(), shared.xp(), shared.items()
+    balance = shared.agris(expected_maximum_points=100_000)
+    wire = Wire()
+    sent = session(wire)
+    with shared:
+        for packet in sent:
+            captures[0].callback(packet)
+        until(lambda: shared.health.packets_processed == len(sent))
+        assert [row.net_xp for row in rest(xp_handle)] == [0, 40]
+        assert len(rest(balance)) == 2 and len(rest(raw)) == 8
+
+        shared.set_profile(replace(profile))
+        assert shared.profile is not profile
+
+        # What the item feature still held is released before the break.
+        held = rest(items)
+        assert sorted(kinds(held[:-1])) == ["inventory_snapshot", "item_received", "item_received",
+                                            "storage_record"]
+        for handle, notice in ((xp_handle, read(xp_handle, 1)[0]), (items, held[-1]),
+                               (balance, read(balance, 1)[0])):
+            assert isinstance(notice, hub.ModuleInterrupted) and notice.cause == "profile_changed"
+            assert notice.module == handle.feature
+            assert handle.status.state == "interrupted" and handle.poll(0) is None
+        assert held[-1].previous.events == 4 and items.status.previous == held[-1].previous
+        assert not items.status.detail.state_reliable
+        assert raw.poll(0) is None and raw.status.state == "tracking"
+
+        more = [wire.send(xp(500)), wire.send(agris(99000)[0]), wire.send(receipt(7009)), wire.send(xp(530))]
+        for packet in more:
+            captures[0].callback(packet)
+        resumed, first, second = read(xp_handle, 3)
+        assert isinstance(resumed, hub.ModuleResumed) and resumed.cause == "profile_changed"
+        assert not resumed.connection_changed
+        # Nothing learned under the old profile is carried over: a new baseline.
+        assert (first.net_xp, first.delta_xp, second.net_xp) == (0, None, 30)
+        assert kinds(read(items, 2)) == ["ModuleResumed", "item_received"]
+        assert items.status.detail.events == 1
+        assert [type(item).__name__ for item in read(balance, 2)] == ["ModuleResumed", "AgrisBalance"]
+        assert len(read(raw, 4)) == 4
+        assert shared.health.packets_processed == len(sent) + len(more)
+        assert len(shared.handles) == 4
+
+
+def test_a_profile_that_drops_a_layout_leaves_the_feature_waiting(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle, items = shared.xp(), shared.items(shared=True)
+    balance = shared.agris(expected_maximum_points=100_000)
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        captures[0].callback(wire.send(xp(100)))
+        assert read(xp_handle, 1)[0].net_xp == 0
+
+        shared.set_profile(replace(profile, xp=None, agris=None))
+        assert isinstance(read(xp_handle, 1)[0], hub.ModuleInterrupted)
+        status = xp_handle.status
+        assert status.state == "waiting" and "no XP layout" in (status.reason or "")
+        assert status.previous.reading.current_xp == 100
+        # Agris was attached on a layout: it waits, it does not fall back to discovery.
+        assert isinstance(read(balance, 1)[0], hub.ModuleInterrupted)
+        assert balance.status.state == "waiting" and "Agris" in (balance.status.reason or "")
+        captures[0].callback(wire.send(xp(130)))
+        captures[0].callback(wire.send(receipt(7003)))
+        entry = shared.poll(5)
+        assert entry is not None and entry[0] is items and isinstance(entry[1], hub.ModuleInterrupted)
+        assert kinds([shared.poll(5)[1], shared.poll(5)[1]]) == ["ModuleResumed", "item_received"]  # type: ignore[index]
+        assert xp_handle.poll(0.05) is None
+
+        # Still not served: no second notice, the reason is current.
+        shared.set_profile(replace(profile, xp=None))
+        assert xp_handle.poll(0.05) is None and xp_handle.status.state == "waiting"
+        assert isinstance(shared.poll(5)[1], hub.ModuleInterrupted)  # type: ignore[index]
+        assert [type(item).__name__ for item in read(balance, 0)] == []
+        captures[0].callback(wire.send(agris(99000)[0]))
+        assert [type(item).__name__ for item in read(balance, 2)] == ["ModuleResumed", "AgrisBalance"]
+
+        # A later profile serves it again.
+        shared.set_profile(profile)
+        assert xp_handle.status.state == "interrupted"
+        captures[0].callback(wire.send(xp(160)))
+        resumed, reading = read(xp_handle, 2)
+        assert isinstance(resumed, hub.ModuleResumed) and reading.net_xp == 0 and reading.current_xp == 160
+        assert isinstance(read(balance, 1)[0], hub.ModuleInterrupted)
+        xp_handle.close()
+        shared.set_profile(replace(profile))
+        assert xp_handle.closed and xp_handle.poll(0) is None
+
+
+def test_agris_in_discovery_is_not_restarted_by_a_profile_change(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=replace(profile, agris=None))
+    balance, raw = shared.agris(expected_maximum_points=100_000), shared.raw(opcodes=[0x7777])
+    with shared:
+        shared.set_profile(profile)
+        shared.set_profile(replace(profile, xp=None))
+        assert balance.poll(0.05) is None and raw.poll(0) is None
+        assert balance.status.state == "waiting" and balance.status.reason is None
+
+
+def test_an_invalid_profile_changes_nothing(captures: list[HubCapture], profile: Any, tmp_path: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        captures[0].callback(wire.send(xp(100)))
+        read(xp_handle, 1)
+        broken = tmp_path / "broken.local"
+        broken.write_text("{ not a profile", encoding="utf-8")
+        for bad, error in ((replace(profile, active=False), ProfileError), (broken, ProfileError),
+                           (tmp_path / "missing.local", FileNotFoundError), (None, TypeError), (7, TypeError)):
+            with pytest.raises(error):
+                shared.set_profile(bad)  # type: ignore[arg-type]
+        assert shared.profile is profile
+        captures[0].callback(wire.send(xp(125)))
+        assert read(xp_handle, 1)[0].net_xp == 25
+        assert xp_handle.status.state == "tracking"
+
+
+def test_a_profile_change_from_another_thread_loses_no_packet(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile, live_options=LiveCaptureOptions(packet_queue_size=100_000))
+    raw, xp_handle = shared.raw(queue_size=100_000), shared.xp(queue_size=100_000)
+    wire = Wire()
+    count = 3000
+    packets = [wire.flag(SYN)] + [wire.send(xp(100 + step // 5)) for step in range(count)]
+    swaps = 0
+
+    def swapping() -> None:
+        nonlocal swaps
+        while not done.is_set():
+            shared.set_profile(replace(profile))
+            swaps += 1
+            done.wait(0.003)
+
+    done = threading.Event()
+    with shared:
+        swapper = threading.Thread(target=swapping)
+        swapper.start()
+        for number, packet in enumerate(packets):
+            captures[0].callback(packet)
+            if number % 200 == 0:
+                done.wait(0.005)
+        until(lambda: shared.health.packets_processed == len(packets), seconds=30)
+        done.set()
+        swapper.join(10)
+        assert not swapper.is_alive() and swaps > 3
+        # Every message was framed and reached Raw, whatever was swapped meanwhile.
+        messages = rest(raw)
+        assert len(messages) == count and all(isinstance(message, RawMessage) for message in messages)
+        assert shared.health.capture_is_clean and shared.health.messages_observed == count
+        got = rest(xp_handle)
+        readings = [item for item in got if not isinstance(item, (hub.ModuleInterrupted, hub.ModuleResumed))]
+        notices = [type(item).__name__ for item in got if isinstance(item, (hub.ModuleInterrupted, hub.ModuleResumed))]
+        # Interrupted and resumed alternate; no reading crosses a swap.
+        assert notices[::2] == ["ModuleInterrupted"] * len(notices[::2])
+        assert notices[1::2] == ["ModuleResumed"] * len(notices[1::2])
+        assert readings and all(reading.net_xp >= 0 for reading in readings)
+        assert xp_handle.status.state in ("tracking", "interrupted")
+
+
+def test_a_profile_set_before_start_is_the_one_used(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub()
+    shared.set_profile(profile)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        captures[0].callback(wire.send(xp(100)))
+        assert read(xp_handle, 1)[0].current_xp == 100
+    shared.set_profile(replace(profile))
+    assert xp_handle.closed
