@@ -1,7 +1,7 @@
 """The item decoder on a shared hub: it reports breaks and recovers."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -74,10 +74,13 @@ class SharedItemModule(SharedModule[BDOEvent]):
         self._live = False
 
     def opcodes(self) -> frozenset[int] | None:
-        return self._collector.wanted_opcodes
+        return self._collector.opcodes_now()
+
+    def windows(self) -> Mapping[int, int]:
+        return self._collector.windows
 
     def attached(self, hub: FrameHub, flows: object) -> None:
-        self._collector._hub = hub
+        self._collector._bind(hub, self)
         self._live = hub.live
         super().attached(hub, {})
 

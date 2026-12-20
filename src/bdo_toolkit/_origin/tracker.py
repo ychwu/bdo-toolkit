@@ -206,14 +206,31 @@ class DepositOriginTracker:
                     start: message for start, message in buffered.items() if start in keep
                 }
 
-    def observe_frame(self, frame: BDOFrame) -> None:
-        """Observe one generic frame as one serialized tracker operation."""
+    def observe_frame(
+        self,
+        frame: BDOFrame,
+        *,
+        behind: bool = False,
+        latest: Optional[float] = None,
+    ) -> None:
+        """Observe one generic frame as one serialized tracker operation.
+
+        A caller that does not show every frame says what the missing ones
+        would have told the manual ledger: ``behind`` when the frame starts
+        before the end of an earlier one, and ``latest``, the latest time
+        of any frame of the connection so far.
+        """
         with self._state_lock:
-            self._observe_frame_locked(frame)
+            self._observe_frame_locked(frame, behind, latest)
         self._drain_outbox()
 
-    def _observe_frame_locked(self, frame: BDOFrame) -> None:
-        self._manual._observe_manual_frame_locked(frame)
+    def _observe_frame_locked(
+        self,
+        frame: BDOFrame,
+        behind: bool = False,
+        latest: Optional[float] = None,
+    ) -> None:
+        self._manual._observe_manual_frame_locked(frame, behind, latest)
         window = self._recent.setdefault(
             frame.context.flow,
             deque(maxlen=self.BACKWARD_WINDOW),

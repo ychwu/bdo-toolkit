@@ -203,10 +203,14 @@ def test_held_storage_events_time_out_on_a_live_hub_tick_and_on_packet_time_in_r
         assert kinds(drain(module)) == ([] if live else ["storage_record"])
 
 
-def test_a_receipt_filter_asks_only_for_the_profile_opcodes() -> None:
+def test_the_item_module_asks_only_for_the_profile_opcodes() -> None:
     module = SharedItemModule(framing_profile(), event_filter=EventFilter(event_types={"item_received"}))
     assert module.opcodes() == frozenset({0x1111, 0x2222, 0x3333})
-    assert SharedItemModule(framing_profile()).opcodes() is None
+    assert module.windows() == {}
+    # With origin on it also asks for the messages after a storage message.
+    with_origin = SharedItemModule(framing_profile())
+    assert with_origin.opcodes() == frozenset({0x1111, 0x2222, 0x3333})
+    assert with_origin.windows() == {0x3333: 32}
 
 
 @pytest.fixture

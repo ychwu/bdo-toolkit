@@ -55,6 +55,10 @@ _PACKET_WORKER_STOP = object()
 _FRAME_HISTORY_LIMIT = DEDUP_HISTORY_LIMIT
 # A connection this long without a segment is closed by a live session.
 _ITEM_FLOW_IDLE_SECONDS = 300.0
+# Messages delivered after a storage message (origin's lookahead) and after
+# an inventory decrement (the successors the manual ledger counts).
+_STORAGE_WINDOW = DepositOriginTracker.LOOKAHEAD_FRAMES
+_DECREMENT_WINDOW = 2
 type _FrameIdentity = tuple[FlowKey, int, Optional[int]]
 type _BatchKey = tuple[FlowKey, int, float]
 
@@ -178,10 +182,13 @@ class _ItemModule(HubModule):
         self._collector = collector
 
     def opcodes(self) -> frozenset[int] | None:
-        return self._collector.wanted_opcodes
+        return self._collector.opcodes_now()
+
+    def windows(self) -> Mapping[int, int]:
+        return self._collector.windows
 
     def attached(self, hub: FrameHub, flows: Mapping[int, FlowKey]) -> None:
-        self._collector._hub = hub
+        self._collector._bind(hub, self)
 
     def on_frame(self, frame: BDOFrame) -> None:
         self._collector._frame_arrived(frame)
@@ -387,14 +394,28 @@ class _EventCollector:
                 self._observe_storage_message if self._storage_observed else None
             ),
         )
-        # Origin and a frame observer look at every message; the decoders
-        # alone need only the profile's opcodes.
+        # A frame observer looks at every message. The decoders need the
+        # profile's opcodes. Origin needs those, the messages right after a
+        # storage message or an inventory decrement (delivered as windows),
+        # and every message while it holds an operation open.
+        profile_opcodes = {spec.opcode for spec in self.event_specs}
+        self.windows: dict[int, int] = {}
+        if self._tracker is not None and frame_observer is None:
+            self.windows = {
+                **{spec.opcode: _DECREMENT_WINDOW for spec in authority.decrement_specs},
+                **{opcode: _STORAGE_WINDOW for opcode in self._storage_opcodes},
+            }
+            profile_opcodes.update(self.windows)
         self.wanted_opcodes: frozenset[int] | None = (
-            None
-            if self._tracker is not None or frame_observer is not None
-            else frozenset(spec.opcode for spec in self.event_specs)
+            None if frame_observer is not None else frozenset(profile_opcodes)
         )
+        # True while origin holds an operation and so receives everything.
+        self._watching = False
+        self._refresh: Optional[Callable[[], None]] = None
         self._batch: list[BDOFrame] = []
+        # For each frame of the batch: does it repeat bytes its connection
+        # already passed, and that connection's latest frame time.
+        self._batch_marks: list[tuple[bool, float]] = []
         self._batch_key: Optional[_BatchKey] = None
         self._hub: Optional[FrameHub] = None
         self.module = _ItemModule(self)
@@ -415,6 +436,30 @@ class _EventCollector:
 
     # --- frames from the hub ---
 
+    def _bind(self, hub: FrameHub, module: HubModule) -> None:
+        self._hub = hub
+        self._refresh = lambda: hub.refresh(module)
+
+    def opcodes_now(self) -> frozenset[int] | None:
+        """What to receive from the next packet on."""
+        return None if self._watching else self.wanted_opcodes
+
+    def _watch(self) -> None:
+        """Receive every message exactly while origin holds an operation.
+
+        An open operation counts the messages that follow it and compares
+        their times with its own, on any connection. Nothing else in the
+        item path reads a message outside the profile and its windows.
+        """
+        tracker = self._tracker
+        if tracker is None or self.wanted_opcodes is None:
+            return
+        watching = tracker.has_pending()
+        if watching != self._watching:
+            self._watching = watching
+            if self._refresh is not None:
+                self._refresh()
+
     def _frame_arrived(self, frame: BDOFrame) -> None:
         """Hold a frame until the rest of its reassembled chunk has arrived."""
         context = frame.context
@@ -424,22 +469,26 @@ class _EventCollector:
             self.flush()
             self._batch_key = key
         self._batch.append(frame)
+        hub = self._hub
+        assert hub is not None
+        self._batch_marks.append((hub.frame_behind, hub.flow_latest))
 
     def flush(self) -> None:
         """Decode the frames held since the last packet or connection event."""
         frames = self._batch
         if not frames:
             return
-        self._batch, self._batch_key = [], None
+        marks = self._batch_marks
+        self._batch, self._batch_key, self._batch_marks = [], None, []
         tracker = self._tracker
         frame_observer = self._frame_observer
         if tracker is not None:
             tracker.begin_frames(frames)
-        for frame in frames:
+        for frame, (behind, latest) in zip(frames, marks):
             if frame.opcode in self._storage_opcodes and frame.flag == 0 and self._storage_observed:
                 self._observe_short_storage_frame(frame)
             if tracker is not None:
-                tracker.observe_frame(frame)
+                tracker.observe_frame(frame, behind=behind, latest=latest)
             if frame_observer is not None:
                 frame_observer(frame)
         decode = self._decoder.decode
@@ -451,6 +500,7 @@ class _EventCollector:
                 self._handle_record(record, frame.message)
         if tracker is not None:
             tracker.release_frames(frames[0].context.flow)
+            self._watch()
 
     def _is_duplicate_frame(self, frame: BDOFrame) -> bool:
         """Has this connection already delivered a message at this position?"""
@@ -587,6 +637,7 @@ class _EventCollector:
         # tracker. Close that tracker only after those records arrive.
         if self._tracker is not None:
             self._tracker.close_flow(flow)
+            self._watch()
         self._storage_destination_validator.close_flow(flow)
         self._hydration.close_flow(
             Flow(
@@ -803,12 +854,14 @@ class _EventCollector:
     def flush_stale(self, now: float) -> None:
         if self._tracker is not None:
             self._tracker.flush_stale(now)
+            self._watch()
         self._hydration.flush_stale(now)
 
     def finalize(self) -> None:
         self.flush()
         if self._tracker is not None:
             self._tracker.finalize_all()
+            self._watch()
         self._hydration.finalize_all()
 
 

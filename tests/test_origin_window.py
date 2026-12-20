@@ -833,3 +833,157 @@ def test_the_scenarios_cover_every_label():
     assert sources == {"Worker Production", "Player Inventory", None}
     assert {"adjacent-structural-chain", "unambiguous-bounded-window",
             "repeated-structural-chain"} <= reasons
+
+
+# What the item module receives ----------------------------------------------
+
+
+def received_by(profile, steps):
+    """Events, and how many messages reached the item module."""
+    collector = _EventCollector(server_ports=(8889,), opcode_profile=profile)
+    arrived = collector._frame_arrived
+    count = [0]
+
+    def counting(frame):
+        count[0] += 1
+        arrived(frame)
+
+    collector._frame_arrived = counting
+    address = dict(source_ip=SERVER[0], source_port=SERVER[1],
+                   destination_ip=CLIENTS[0][0], destination_port=CLIENTS[0][1])
+    collector.engine.process_tcp_segment(**address, sequence=999, payload=b"", timestamp=T, syn=True)
+    position = 1000
+    for payload, timestamp in steps:
+        collector.engine.process_tcp_segment(**address, sequence=position, payload=payload,
+                                             timestamp=timestamp)
+        position += len(payload)
+    collector.engine.finish()
+    collector.finalize()
+    return [(event.item_id, event.source) for event in collector.drain_events()], count[0]
+
+
+def one_per_segment(messages, start=T, step=0.001):
+    return [(message, start + step * index) for index, message in enumerate(messages)]
+
+
+def test_idle_origin_receives_only_the_profile_and_its_windows(profile):
+    quiet = [filler() for _ in range(200)]
+    worker = [storage(7001), first(), second()]
+    events, received = received_by(profile, one_per_segment(quiet + worker + quiet))
+    assert events == [(7001, "Worker Production")]
+    # The storage message and the 32 messages after it.
+    assert received == 33
+
+    events, received = received_by(profile, one_per_segment(quiet + [decrement(5)] + quiet))
+    assert events == []
+    assert received == 3
+
+
+def test_an_open_operation_receives_every_message_until_it_closes(profile):
+    quiet = [filler() for _ in range(200)]
+    events, received = received_by(profile, one_per_segment(quiet + [storage(7001)] + quiet))
+    # No proof follows, so the operation stays open for 32 messages.
+    assert events == [(7001, None)]
+    assert received == 33
+
+    # Proof that arrives late is still found, and nothing more is received
+    # once the operation has closed.
+    late = [storage(7001), filler(), first(), filler(), second()]
+    events, received = received_by(profile, one_per_segment(quiet + late + quiet))
+    assert events == [(7001, "Worker Production")]
+    assert received == 33
+
+
+def test_a_connection_that_only_carries_other_traffic_is_not_received(profile):
+    collector = _EventCollector(server_ports=(8889,), opcode_profile=profile)
+    seen = []
+    arrived = collector._frame_arrived
+    collector._frame_arrived = lambda frame: (seen.append(frame.context.flow.destination_port),
+                                              arrived(frame))[1]
+    for connection, client in enumerate(CLIENTS):
+        collector.engine.process_tcp_segment(
+            source_ip=SERVER[0], source_port=SERVER[1], destination_ip=client[0],
+            destination_port=client[1], sequence=999, payload=b"", timestamp=T, syn=True)
+    position = [1000, 1000]
+
+    def send(connection, payload, timestamp):
+        client = CLIENTS[connection]
+        collector.engine.process_tcp_segment(
+            source_ip=SERVER[0], source_port=SERVER[1], destination_ip=client[0],
+            destination_port=client[1], sequence=position[connection], payload=payload,
+            timestamp=timestamp)
+        position[connection] += len(payload)
+
+    send(1, filler(5), T)
+    send(0, storage(7001), T + 0.1)
+    # While the operation is open, the other connection's messages are
+    # received: their times can close it.
+    send(1, filler(5), T + 0.2)
+    send(0, first() + second(), T + 0.3)
+    send(1, filler(5), T + 0.4)
+    collector.engine.finish()
+    collector.finalize()
+    assert [(event.item_id, event.source) for event in collector.drain_events()] == [
+        (7001, "Worker Production")]
+    assert seen.count(CLIENTS[1][1]) == 5
+
+
+@pytest.mark.parametrize("name", SCENARIOS)
+def test_items_on_a_shared_hub_do_not_depend_on_the_other_modules(name, profile):
+    from bdo_toolkit._captured_packets import RAW_IP_LINK_TYPE, segment_packet
+    from bdo_toolkit._hub import FrameHub, HubModule
+    from bdo_toolkit._item_module import SharedItemModule
+
+    class Everything(HubModule):
+        name = "everything"
+
+    class Fillers(HubModule):
+        name = "fillers"
+
+        def opcodes(self):
+            return frozenset({0x7777})
+
+        def windows(self):
+            return {0x7777: 40, STORAGE: 50}
+
+    def play_shared(*others):
+        hub = FrameHub((8889,), isolate=True)
+        seen = []
+        items = SharedItemModule(profile, origin_observer=seen.append, queue_size=10**6)
+        hub.attach(items)
+        for other in others:
+            hub.attach(other)
+        position = {}
+
+        def segment(connection, sequence, payload, timestamp, syn=False):
+            client = CLIENTS[connection]
+            hub.feed(RAW_IP_LINK_TYPE, timestamp, segment_packet(
+                source_ip=SERVER[0], source_port=SERVER[1], destination_ip=client[0],
+                destination_port=client[1], sequence=sequence, payload=payload, syn=syn))
+            hub.tick()
+
+        for step in SCENARIOS[name]():
+            if step[0] == "lose":
+                position[0] += step[1]
+                continue
+            if step[0] == "reconnect":
+                position[0] = 700_000
+                segment(0, position[0] - 1, b"", step[1], syn=True)
+                continue
+            payload, timestamp = step[0], step[1]
+            connection = step[2] if len(step) > 2 else 0
+            if connection not in position:
+                position[connection] = 1000 * (connection + 1)
+                segment(connection, position[connection] - 1, b"", timestamp, syn=True)
+            segment(connection, position[connection], payload, timestamp)
+            position[connection] += len(payload)
+        hub.finish()
+        out = []
+        while (item := items.reader.poll(0)) is not None:
+            out.append(repr(item))
+        return out, [repr(one) for one in seen]
+
+    alone = play_shared()
+    assert alone[0]
+    assert play_shared(Everything()) == alone
+    assert play_shared(Fillers()) == alone
