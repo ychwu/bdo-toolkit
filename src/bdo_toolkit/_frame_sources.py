@@ -77,11 +77,15 @@ class FrameSource(Protocol):
 
 
 def open_frame_source(ports: Iterable[int], *, live: bool = False,
-                      idle_seconds: float | None = None) -> FrameSource:
-    """The source of the core this process selected."""
-    if core_info().name == "rust":
-        return RustFrameSource(ports, live=live, idle_seconds=idle_seconds)
-    return PythonFrameSource(ports, live=live, idle_seconds=idle_seconds)
+                      idle_seconds: float | None = None,
+                      generations: int = 0, frames: int = 0) -> FrameSource:
+    """The source of the core this process selected.
+
+    ``generations`` and ``frames`` are what an earlier source of the same
+    owner counted; this one numbers its connections and frames after them.
+    """
+    kind = RustFrameSource if core_info().name == "rust" else PythonFrameSource
+    return kind(ports, live=live, idle_seconds=idle_seconds, generations=generations, frames=frames)
 
 
 def _captured_ip_bytes(link_type: int, data: bytes) -> bytes | None:
@@ -102,7 +106,7 @@ class RustFrameSource:
     core: CoreName = "rust"
 
     def __init__(self, ports: Iterable[int], *, live: bool = False,
-                 idle_seconds: float | None = None) -> None:
+                 idle_seconds: float | None = None, generations: int = 0, frames: int = 0) -> None:
         self.server_ports = validate_server_ports(ports)
         module = load_frame_core()
         self.frame, self.flow_start, self.gap = module.Frame, module.FlowStart, module.Gap
@@ -110,7 +114,8 @@ class RustFrameSource:
         self._core = module.FrameCore(server_ports=self.server_ports,
                                       clock="service" if live else "packet",
                                       max_flows=MAX_FLOWS, max_pending_segments=MAX_PENDING_SEGMENTS,
-                                      max_pending_bytes=MAX_PENDING_BYTES, idle_seconds=idle_seconds)
+                                      max_pending_bytes=MAX_PENDING_BYTES, idle_seconds=idle_seconds,
+                                      first_generation=generations, frames_seen=frames)
         self.set_wanted = self._core.set_wanted
         self.set_windows = self._core.set_windows
         self.service = self._core.service
@@ -360,10 +365,12 @@ class PythonFrameSource:
     rejected: type = PythonRejected
 
     def __init__(self, ports: Iterable[int], *, live: bool = False,
-                 idle_seconds: float | None = None) -> None:
+                 idle_seconds: float | None = None, generations: int = 0, frames: int = 0) -> None:
         self.server_ports = validate_server_ports(ports)
         self._live = live
         self._manager = _RecordingFlowManager(self.server_ports, live=live, idle_seconds=idle_seconds)
+        self._manager._next_flow_generation = generations
+        self._manager.frames = frames
         self._handler = make_packet_handler(self._manager)
         self.next_deadline = self._manager.next_deadline
 

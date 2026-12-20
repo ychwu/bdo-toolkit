@@ -216,15 +216,21 @@ class CaptureHub:
     before ``start()`` or at any time while it runs, from any thread. A loss
     does not end the hub: each feature reports the break on its own handle
     and recovers. Single-use, like the other sessions.
+
+    A capture that fails after it had started is opened again, after 1, 2,
+    5, 10 and then every 30 seconds, until that works or the hub is stopped;
+    every feature receives ``ModuleInterrupted`` with the cause
+    ``capture_restarted``. ``reopen=False`` ends the hub with the error
+    instead. A capture that cannot be opened at ``start()`` always raises.
     """
 
     def __init__(self, *, profile: str | Path | OpcodeProfile | None = None,
                  live_options: LiveCaptureOptions | None = None,
                  capture_seconds: float | None = None,
-                 save_pcap: str | Path | None = None) -> None:
+                 save_pcap: str | Path | None = None, reopen: bool = True) -> None:
         self._profile = _loaded(profile)
         self._hub = _PrivateCaptureHub(live_options=live_options, capture_seconds=capture_seconds,
-                                       save_pcap=save_pcap)
+                                       save_pcap=save_pcap, reopen=reopen)
         self._hub.on_end.append(self._ended)
         self._handles: list[FeatureHandle[Any]] = []
         # Shared handles in the order their items arrived, one entry per item.
@@ -440,7 +446,13 @@ class CaptureHub:
 
     @property
     def state(self) -> HubState:
-        return "stopped" if not self._hub.running else "capturing"
+        """``capturing``, ``reopening`` after the capture was lost, or ``stopped``."""
+        return self._hub.capture_state
+
+    @property
+    def capture_error(self) -> BaseException | None:
+        """Why the capture is not open, while the hub is reopening it."""
+        return self._hub.capture_error
 
     @property
     def error(self) -> BaseException | None:

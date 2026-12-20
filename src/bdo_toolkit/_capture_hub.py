@@ -6,14 +6,17 @@ told and recover by themselves, each read through its own ``ModuleReader``.
 """
 from __future__ import annotations
 
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from queue import Empty
 from threading import Event, RLock, current_thread
+from typing import Any, Literal
 
 from ._capture_options import LiveCaptureOptions
-from ._captured_packets import CapturedPacket
+from ._captured_packets import CapturedPacket, LinkTypeChanged
 from ._core import CoreName
 from ._hub import FrameHub, HubModule
 from ._observation_session import CALLER_WAIT_SECONDS
@@ -22,6 +25,32 @@ from ._tracked_capture import HubSession, checked_live_options
 # A connection this long without a segment is closed, so that one whose end
 # was never captured does not keep its place, or its modules waiting, forever.
 IDLE_FLOW_SECONDS = 300.0
+# Seconds before each attempt to open a lost capture again; the last one
+# repeats for as long as the hub runs.
+REOPEN_WAIT_SECONDS = (1.0, 2.0, 5.0, 10.0, 30.0)
+# Counter reads in a row that must fail, after one that worked, before a
+# capture that still claims to run is taken for lost.
+_UNREADABLE_COUNTER_READS = 2
+
+type CaptureState = Literal["capturing", "reopening", "stopped"]
+
+
+class _SavedCapture:
+    """The capture file of a hub: a new link type ends saving, not the hub."""
+
+    def __init__(self, writer: Any) -> None:
+        self._writer = writer
+        self.stopped_because: str | None = None
+
+    def write(self, packet: CapturedPacket) -> None:
+        if self.stopped_because is None:
+            try:
+                self._writer.write(packet)
+            except LinkTypeChanged as exc:
+                self.stopped_because = f"saving stopped: {exc}"
+
+    def close(self) -> None:
+        self._writer.close()
 
 
 @dataclass(frozen=True)
@@ -41,12 +70,18 @@ class HubHealth:
     capture_buffer_bytes: int | None = None
     cleanup_incomplete: bool = False
     core: CoreName = "python"
+    # How often a lost capture was opened again. The driver's counters
+    # (pcap_*) are those of the capture open now.
+    capture_restarts: int = 0
+    # Why the capture file stopped receiving packets, if it did.
+    saving_stopped: str | None = None
 
     @property
     def capture_is_clean(self) -> bool:
         """No known loss; None native counters remain unknown."""
         return not (self.packets_rejected or self.packet_queue_overflows or self.tcp_gap_resets
-                    or self.flow_state_evictions or self.pcap_dropped or self.pcap_interface_dropped)
+                    or self.flow_state_evictions or self.pcap_dropped or self.pcap_interface_dropped
+                    or self.capture_restarts)
 
     def to_dict(self) -> dict[str, object]:
         return {**asdict(self), "capture_is_clean": self.capture_is_clean}
@@ -84,8 +119,24 @@ class CaptureHub(HubSession[None, None]):
 
     def __init__(self, *, live_options: LiveCaptureOptions | None = None,
                  capture_seconds: float | None = None, save_pcap: str | Path | None = None,
-                 idle_seconds: float | None = IDLE_FLOW_SECONDS) -> None:
+                 idle_seconds: float | None = IDLE_FLOW_SECONDS, reopen: bool = False) -> None:
+        if not isinstance(reopen, bool):
+            raise TypeError("reopen must be a boolean")
         options = checked_live_options(live_options)
+        # Reopening: a capture that fails after it had started is opened
+        # again instead of ending the hub. Everything here uses only what a
+        # capture object offers: start, stop, running, its error, its
+        # counters, and the optional prepare_reopen.
+        self._reopen = reopen
+        self._reopening = False
+        self._capture_error: BaseException | None = None
+        self._attempts = 0
+        self._retry_at = 0.0
+        self._restarts = 0
+        self._retired: list[Any] = []
+        self._counters_read = False
+        self._counters_unreadable = 0
+        self._saved: _SavedCapture | None = None
         # Losses seen by the capture thread, and those the modules know about.
         self._losses = self._losses_told = 0
         self._driver_drops = 0
@@ -99,6 +150,115 @@ class CaptureHub(HubSession[None, None]):
         super().__init__(label="Hub", snapshot=lambda: None,
                          hub=FrameHub(options.ports, live=True, isolate=True, idle_seconds=idle_seconds),
                          live_options=options, capture_seconds=capture_seconds, save_pcap=save_pcap)
+        open_writer = self._writer_factory
+
+        def saved(path: Path) -> _SavedCapture:
+            self._saved = _SavedCapture(open_writer(path))
+            return self._saved
+
+        self._writer_factory = saved
+
+    # Reopening ------------------------------------------------------------
+
+    @property
+    def capture_state(self) -> CaptureState:
+        if not self.running:
+            return "stopped"
+        return "reopening" if self._reopening else "capturing"
+
+    @property
+    def capture_error(self) -> BaseException | None:
+        """Why the capture is not open, while it is being opened again."""
+        return self._capture_error if self._reopening else None
+
+    def _check_capture(self) -> None:
+        if self._reopening:
+            if time.monotonic() >= self._retry_at:
+                self._open_again()
+            return
+        try:
+            super()._check_capture()
+            if self._counters_unreadable >= _UNREADABLE_COUNTER_READS:
+                raise RuntimeError("the capture driver no longer reports its counters")
+        except Exception as exc:
+            if not self._reopen:
+                raise
+            self._capture_lost(exc)
+
+    def _read_stats(self, *, final: bool = False) -> None:
+        super()._read_stats(final=final)
+        if final or self._capture is None:
+            return
+        if self._stats.received is not None:
+            self._counters_read, self._counters_unreadable = True, 0
+        elif self._counters_read:
+            self._counters_unreadable += 1
+
+    def _retire(self, capture: Any) -> None:
+        try:
+            if not capture.stopped:
+                capture.stop()
+        except BaseException:
+            pass
+        if capture.cleanup_incomplete or not capture.stopped:
+            # Still holds its adapter; stop() is tried again at the end.
+            self._retired.append(capture)
+
+    def _capture_lost(self, error: BaseException) -> None:
+        capture, self._capture = self._capture, None
+        self._capture_started = False
+        self._retire(capture)
+        # What it had captured is still read, then nothing from before the
+        # break continues.
+        while True:
+            try:
+                packet = self._packets.get_nowait()
+            except Empty:
+                break
+            self._process(packet)
+        self._tell_losses(self._losses)
+        self._hub.restart(f"the capture stopped ({type(error).__name__}: {error}) and is being opened again")
+        self._counters_read, self._counters_unreadable = False, 0
+        self._capture_error, self._attempts = error, 0
+        self._retry_at = time.monotonic() + REOPEN_WAIT_SECONDS[0]
+        self._reopening = True
+
+    def _open_again(self) -> None:
+        capture: Any = None
+        try:
+            capture = self._capture_factory(capture_options=self._options, on_packet=self._accept)
+            prepare = getattr(capture, "prepare_reopen", None)
+            if prepare is not None:
+                prepare()
+            capture.start()
+            capture.raise_if_failed()
+        except Exception as exc:
+            if capture is not None and getattr(capture, "cleanup_incomplete", False):
+                self._retired.append(capture)
+            self._capture_error = exc
+            self._attempts += 1
+            wait = REOPEN_WAIT_SECONDS[min(self._attempts, len(REOPEN_WAIT_SECONDS) - 1)]
+            self._retry_at = time.monotonic() + wait
+            return
+        self._capture, self._capture_started = capture, True
+        # The new capture counts its drops from zero.
+        self._driver_drops = 0
+        self._restarts += 1
+        self._reopening = False
+
+    def _wait_seconds(self, *moments: float | None) -> float:
+        return super()._wait_seconds(*moments, self._retry_at if self._reopening else None)
+
+    def _shutdown(self) -> None:
+        retired, self._retired = self._retired, []
+        for capture in retired:
+            try:
+                if not capture.stopped:
+                    capture.stop()
+            except BaseException as exc:
+                self._retired.append(capture)
+                self._record_error(exc)
+        super()._shutdown()
 
     # Membership -----------------------------------------------------------
 
@@ -196,5 +356,8 @@ class CaptureHub(HubSession[None, None]):
 
     @property
     def health(self) -> HubHealth:
+        saved = self._saved
         return HubHealth(messages_observed=self._hub.messages, packets_rejected=self._hub.rejected,
+                         capture_restarts=self._restarts,
+                         saving_stopped=saved.stopped_because if saved is not None else None,
                          **self._health_counts())

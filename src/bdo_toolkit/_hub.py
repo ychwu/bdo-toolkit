@@ -86,6 +86,10 @@ class HubModule:
     def on_loss(self, reason: str) -> None:
         """Packets were lost before framing; no connection can be named."""
 
+    def on_restart(self, reason: str) -> None:
+        """The capture was lost and is opened again; a close of every open
+        connection follows, and nothing from before continues."""
+
     def on_tick(self, now: float) -> None:
         """After every packet, and on the owner's clock while idle."""
 
@@ -140,6 +144,9 @@ class FrameHub:
 
     def __init__(self, ports: Iterable[int], *, live: bool = False, isolate: bool = False,
                  idle_seconds: float | None = None) -> None:
+        self._idle_seconds = idle_seconds
+        # Connections numbered so far, over every source this hub has had.
+        self._generations = 0
         self._source: FrameSource = open_frame_source(ports, live=live, idle_seconds=idle_seconds)
         self.core = self._source.core
         self.server_ports = self._source.server_ports
@@ -209,6 +216,27 @@ class FrameHub:
         for slot in self._slots:
             if slot.module is module:
                 self.detach(slot)
+
+    def restart(self, reason: str) -> None:
+        """The capture underneath was lost and is being opened again.
+
+        Every module is told once, every open connection is closed towards
+        the modules (cause ``restart``), and reassembly starts from nothing.
+        Connection generations and the frame count go on from where they
+        were, so nothing after the restart can be taken for something before.
+        """
+        self._notify("on_restart", reason)
+        for generation, flow in list(self._flows.items()):
+            self._notify("on_flow_close", flow, generation, "restart")
+        self._flows.clear()
+        for slot in self._slots:
+            slot.left.clear()
+            slot.trigger_call.clear()
+        self._source = open_frame_source(self.server_ports, live=self._live, idle_seconds=self._idle_seconds,
+                                         generations=self._generations, frames=self.messages)
+        self._rebuild()
+        for slot in self._slots:
+            self._run(slot, slot.module.refresh_status)
 
     def close(self, error: BaseException | None) -> None:
         """The capture is over; tell every module still attached."""
@@ -325,6 +353,8 @@ class FrameHub:
                 flow = FlowKey(record.source_ip, record.source_port,
                                record.destination_ip, record.destination_port)
                 flows[record.generation] = flow
+                if record.generation > self._generations:
+                    self._generations = record.generation
                 self._notify("on_flow_start", flow, record.generation)
             elif kind is source.gap:
                 self.messages = record.frames_seen
@@ -586,6 +616,9 @@ class SharedModule[R](HubModule):
             self._previous = self.detail() if previous is None else previous
             self.reader.notice(ModuleInterrupted(self.name, cause, reason, self.hub.observed_at, self._previous))
         self.restart()
+
+    def on_restart(self, reason: str) -> None:
+        self.break_now("capture_restarted", reason)
 
     def break_now(self, cause: BreakCause, reason: str) -> None:
         """A break decided by the owner, not seen in the stream."""

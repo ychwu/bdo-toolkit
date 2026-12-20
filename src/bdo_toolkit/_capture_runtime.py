@@ -109,6 +109,18 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _reread_capture_tables() -> None:
+    """Refresh scapy's adapter and route tables; keep the old ones on failure."""
+
+    try:
+        from scapy.config import conf  # type: ignore
+
+        conf.ifaces.reload()
+        conf.route.resync()
+    except Exception:
+        pass
+
+
 def _new_async_sniffer(**options: Any) -> Any:
     from scapy.sendrecv import AsyncSniffer  # type: ignore
 
@@ -237,6 +249,14 @@ class LivePacketCapture:
         self._buffer_error: Optional[BaseException] = None
         self._cleanup_incomplete = False
         self._cleanup_error: Optional[BaseException] = None
+        self._reread_tables = False
+
+    def prepare_reopen(self) -> None:
+        """This capture replaces one that failed: before an automatic adapter
+        choice, read the adapters and routes again, since the tables kept
+        from the first start may name the adapter that went away."""
+
+        self._reread_tables = True
 
     @property
     def endpoint(self) -> Optional[CaptureEndpoint]:
@@ -341,6 +361,8 @@ class LivePacketCapture:
 
             detected_target = None
             if self._capture_options.interface is None:
+                if self._reread_tables:
+                    _reread_capture_tables()
                 detected_target = detect_default_capture_target()
                 capture_interface = detected_target.interface
             else:

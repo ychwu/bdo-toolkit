@@ -101,6 +101,10 @@ def filter_on_dissection(accepts: Callable[[object], bool]) -> Callable[[object]
     return accepts_captured
 
 
+class LinkTypeChanged(ValueError):
+    """A packet's link type is not the one the capture file was started with."""
+
+
 class CapturedPacketWriter:
     """Save captured bytes, timestamps and the link type; nothing is rebuilt."""
 
@@ -128,7 +132,7 @@ class CapturedPacketWriter:
         if self._link_type is None:
             self._start(packet.link_type)
         elif packet.link_type != self._link_type:
-            raise ValueError(
+            raise LinkTypeChanged(
                 f"one capture file cannot hold link types {self._link_type} and {packet.link_type}"
             )
         if self._next_generation:

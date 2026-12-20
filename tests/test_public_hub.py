@@ -5,12 +5,17 @@ from __future__ import annotations
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from bdo_toolkit import BDOEvent, EventFilter, LiveCaptureOptions, ProfileError, hub
+from bdo_toolkit import _capture_hub, _observation_session
+from bdo_toolkit import _tracked_capture as live_module
+from bdo_toolkit._capture_runtime import CaptureStats
+from bdo_toolkit._captured_packets import CapturedPacket
 from bdo_toolkit._hub import FrameHub
 from bdo_toolkit._item_module import SharedItemModule
 from bdo_toolkit.agris._module import AgrisModule
@@ -215,7 +220,7 @@ def test_closing_a_handle_leaves_the_others_running(captures: list[HubCapture], 
 
 
 def test_a_backend_failure_reaches_every_handle(captures: list[HubCapture], profile: Any) -> None:
-    shared = hub.CaptureHub(profile=profile)
+    shared = hub.CaptureHub(profile=profile, reopen=False)
     raw, mixed = shared.raw(), shared.xp(shared=True)
     shared.start()
     captures[0].running = False
@@ -607,3 +612,258 @@ def test_a_profile_set_before_start_is_the_one_used(captures: list[HubCapture], 
         assert read(xp_handle, 1)[0].current_xp == 100
     shared.set_profile(replace(profile))
     assert xp_handle.closed
+
+
+# Reopening the capture ------------------------------------------------------------
+
+
+class Reopenable(HubCapture):
+    """A fake capture whose start can be made to fail."""
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(**options)
+        self.prepared = False
+        self.started_at: float | None = None
+
+    def prepare_reopen(self) -> None:
+        self.prepared = True
+
+    def start(self) -> None:
+        self.started_at = time.monotonic()
+        if self.failures:
+            raise self.failures.pop(0)
+        super().start()
+
+    failures: list[BaseException] = []
+
+
+class Captures(list):  # type: ignore[type-arg]
+    """The captures made so far, and the errors the next starts will raise."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[BaseException] = []
+        self.stats: CaptureStats | None = None
+
+
+@pytest.fixture
+def reopened(monkeypatch: pytest.MonkeyPatch) -> Captures:
+    made = Captures()
+
+    def factory(**options: Any) -> Reopenable:
+        made.append(Reopenable(**options))
+        made[-1].failures = made.failures
+        if made.stats is not None:
+            made[-1].stats = made.stats
+        return made[-1]  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(live_module, "LivePacketCapture", factory)
+    monkeypatch.setattr(_capture_hub, "REOPEN_WAIT_SECONDS", (0.05, 0.1, 0.15, 0.2, 0.25))
+    return made
+
+
+def test_a_lost_capture_is_opened_again_and_every_feature_is_told(reopened: Captures, profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    raw, xp_handle, items = shared.raw(), shared.xp(), shared.items()
+    balance = shared.agris(expected_maximum_points=100_000, shared=True)
+    wire = Wire()
+    sent = session(wire)
+    with shared:
+        first = reopened[0]
+        for packet in sent:
+            first.callback(packet)
+        until(lambda: shared.health.packets_processed == len(sent))
+        epoch = rest(raw)[-1].connection_epoch
+        assert [row.net_xp for row in rest(xp_handle)] == [0, 40]
+        assert shared.state == "capturing" and shared.capture_error is None
+        assert shared.health.capture_restarts == 0
+
+        # Two packets are accepted, then the adapter goes away.
+        first.callback(wire.send(xp(170)))
+        first.callback(wire.send(receipt(7005)))
+        reopened.failures.append(OSError("no such adapter"))
+        first.running = False
+        until(lambda: shared.state == "reopening")
+        assert first.stop_calls == 1 and not first.prepared
+        assert "stopped unexpectedly" in str(shared.capture_error) or "no such adapter" in str(shared.capture_error)
+        assert shared.running and shared.error is None
+
+        # What was captured before is delivered, then the one notice.
+        tail = rest(xp_handle)
+        assert tail[0].net_xp == 70 and isinstance(tail[1], hub.ModuleInterrupted) and len(tail) == 2
+        assert tail[1].cause == "capture_restarted" and "opened again" in tail[1].reason
+        for handle in (raw, items):
+            notices = [item for item in rest(handle) if isinstance(item, hub.ModuleInterrupted)]
+            assert [notice.cause for notice in notices] == ["capture_restarted"], handle.feature
+        told = [shared.poll(5) for _ in range(3)]
+        assert all(entry is not None and entry[0] is balance for entry in told)
+        assert [type(entry[1]).__name__ for entry in told] == [  # type: ignore[index]
+            "AgrisBalance", "AgrisBalance", "ModuleInterrupted"]
+        assert told[2][1].cause == "capture_restarted"  # type: ignore[index]
+
+        until(lambda: shared.state == "capturing")
+        assert len(reopened) == 3 and reopened[1].prepared and reopened[2].prepared
+        second = reopened[2]
+        assert shared.capture_error is None and shared.health.capture_restarts == 1
+        assert not shared.health.capture_is_clean
+
+        # The game connection goes on mid-stream: it is a new connection here.
+        more = [wire.send(xp(200)), wire.send(receipt(7006)), wire.send(xp(230)),
+                wire.send(agris(98000)[0])]
+        for packet in more:
+            second.callback(packet)
+        resumed, start, later = read(xp_handle, 3)
+        assert isinstance(resumed, hub.ModuleResumed) and resumed.cause == "capture_restarted"
+        assert resumed.connection_changed
+        assert (start.net_xp, start.delta_xp, later.net_xp) == (0, None, 30)
+        assert kinds(read(items, 2)) == ["ModuleResumed", "item_received"]
+        messages = read(raw, 5)
+        assert isinstance(messages[0], hub.ModuleResumed)
+        assert {message.connection_epoch for message in messages[1:]} == {epoch + 1}
+        assert [type(entry[1]).__name__ for entry in (shared.poll(5), shared.poll(5))] == [  # type: ignore[index]
+            "ModuleResumed", "AgrisBalance"]
+        assert shared.health.messages_observed == 8 + 2 + 4
+        assert shared.health.packets_processed == len(sent) + 2 + len(more)
+    assert shared.state == "stopped" and second.stop_calls == 1 and shared.error is None
+
+
+def test_attempts_are_spaced_and_go_on_until_one_works(reopened: Captures, profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    with shared:
+        reopened.failures.extend(OSError(f"attempt {number}") for number in range(6))
+        reopened[0].running = False
+        until(lambda: shared.state == "reopening")
+        lost = time.monotonic()
+        until(lambda: len(reopened) >= 3)
+        assert "attempt" in str(shared.capture_error)
+        until(lambda: shared.state == "capturing", seconds=10)
+        assert len(reopened) == 8 and shared.health.capture_restarts == 1
+        starts = [capture.started_at - lost for capture in reopened[1:]]  # type: ignore[operator]
+        waits = [later - earlier for earlier, later in zip([0.0, *starts], starts)]
+        # 0.05, 0.1, 0.15, 0.2, then 0.25 for every further attempt.
+        for wait, least in zip(waits, (0.05, 0.1, 0.15, 0.2, 0.25, 0.25, 0.25)):
+            assert least - 0.03 <= wait < least + 0.6, waits
+        # One loss, one notice, however many attempts.
+        assert [type(item).__name__ for item in rest(xp_handle)] == ["ModuleInterrupted"]
+        # A second loss is a second restart.
+        reopened[-1].error = RuntimeError("the driver was restarted")
+        until(lambda: shared.health.capture_restarts == 2, seconds=10)
+        assert shared.state == "capturing" and rest(xp_handle) == []
+
+
+def test_stop_during_the_wait_returns_promptly(reopened: Captures, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_capture_hub, "REOPEN_WAIT_SECONDS", (30.0, 30.0))
+    shared = hub.CaptureHub()
+    raw = shared.raw()
+    shared.start()
+    reopened[0].running = False
+    until(lambda: shared.state == "reopening")
+    began = time.monotonic()
+    shared.stop()
+    assert time.monotonic() - began < 2.0
+    assert shared.state == "stopped" and shared.error is None and len(reopened) == 1
+    assert [type(item).__name__ for item in rest(raw)] == ["ModuleInterrupted"]
+    assert raw.closed
+
+
+def test_a_failed_first_start_still_raises(reopened: Captures) -> None:
+    reopened.failures.append(PermissionError("Npcap is not installed"))
+    shared = hub.CaptureHub()
+    raw = shared.raw()
+    with pytest.raises(PermissionError, match="Npcap"):
+        shared.start()
+    assert len(reopened) == 1 and shared.state == "stopped"
+    assert isinstance(shared.error, PermissionError)
+    with pytest.raises(PermissionError):
+        raw.poll(1)
+
+
+def test_without_reopen_the_hub_ends_with_the_error(reopened: Captures) -> None:
+    shared = hub.CaptureHub(reopen=False)
+    raw = shared.raw()
+    shared.start()
+    reopened[0].error = OSError("the adapter went away")
+    with pytest.raises(OSError, match="went away"):
+        raw.poll(5)
+    with pytest.raises(OSError):
+        shared.stop()
+    assert len(reopened) == 1 and shared.state == "stopped" and shared.health.capture_restarts == 0
+    with pytest.raises(TypeError):
+        hub.CaptureHub(reopen=1)  # type: ignore[arg-type]
+
+
+def test_counters_that_stop_answering_reopen_the_capture(
+    reopened: Captures, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_observation_session, "_STATS_SECONDS", 0.02)
+    shared = hub.CaptureHub()
+    with shared:
+        first = reopened[0]
+        until(lambda: shared.health.pcap_received == 0)
+        time.sleep(0.2)
+        assert shared.state == "capturing" and len(reopened) == 1
+        # Still "running", but the driver no longer answers.
+        first.stats = CaptureStats(received=None, dropped=None, interface_dropped=None)
+        until(lambda: shared.health.capture_restarts == 1)
+        assert first.stop_calls == 1 and shared.state == "capturing"
+    # A capture whose counters were never readable is not judged by them.
+    never = hub.CaptureHub()
+    made = len(reopened)
+    reopened.stats = CaptureStats()
+    with never:
+        time.sleep(0.3)
+        assert never.state == "capturing" and len(reopened) == made + 1
+
+
+def test_the_capture_file_goes_on_after_a_reopen_until_the_link_type_changes(
+    reopened: Captures, tmp_path: Any, profile: Any,
+) -> None:
+    saved = tmp_path / "long.pcap"
+    shared = hub.CaptureHub(profile=profile, save_pcap=saved)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        for packet in (wire.flag(SYN), wire.send(xp(100))):
+            reopened[0].callback(packet)
+        until(lambda: shared.health.packets_processed == 2)
+        reopened[0].running = False
+        until(lambda: shared.health.capture_restarts == 1)
+        reopened[1].callback(wire.send(xp(120)))
+        until(lambda: shared.health.packets_processed == 3)
+        assert shared.health.saving_stopped is None
+        reopened[1].running = False
+        until(lambda: shared.health.capture_restarts == 2)
+        # The new adapter hands over packets without an Ethernet header.
+        for value in (150, 180):
+            ethernet = wire.send(xp(value))
+            reopened[2].callback(CapturedPacket(101, ethernet.timestamp, ethernet.data[14:]))
+        until(lambda: shared.health.packets_processed == 5)
+        assert "link types 1 and 101" in (shared.health.saving_stopped or "")
+        assert shared.running and shared.state == "capturing"
+        got = rest(xp_handle)
+        assert [item.current_xp for item in got if hasattr(item, "current_xp")] == [100, 120, 150, 180]
+    from bdo_toolkit.raw import replay_raw
+    with replay_raw(saved) as replayed:
+        assert len(list(replayed)) == 2
+
+
+def test_features_can_be_attached_and_the_profile_changed_while_reopening(
+    reopened: Captures, profile: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        reopened.failures.extend(OSError("gone") for _ in range(3))
+        reopened[0].running = False
+        until(lambda: shared.state == "reopening")
+        late = shared.raw()
+        shared.set_profile(replace(profile))
+        xp_handle.close()
+        again = shared.xp()
+        until(lambda: shared.state == "capturing", seconds=10)
+        reopened[-1].callback(wire.send(xp(100)))
+        assert isinstance(read(late, 1)[0], RawMessage)
+        assert read(again, 1)[0].net_xp == 0
+        assert [type(item).__name__ for item in rest(xp_handle)] == ["ModuleInterrupted"]

@@ -23,7 +23,7 @@ use parse::{Parsed, PortSet};
 use reassembly::{FlowManager, Limits};
 
 /// Bumped whenever a record field, argument or meaning changes.
-const INTERFACE_VERSION: u32 = 5;
+const INTERFACE_VERSION: u32 = 6;
 
 pyo3::create_exception!(
     _framecore,
@@ -336,6 +336,8 @@ impl FrameCore {
         max_pending_bytes = Some(8 * 1024 * 1024),
         idle_seconds = None,
         max_total_pending_bytes = Some(64 * 1024 * 1024),
+        first_generation = 0,
+        frames_seen = 0,
     ))]
     fn new(
         server_ports: &Bound<'_, PyAny>,
@@ -346,6 +348,8 @@ impl FrameCore {
         max_pending_bytes: Option<i64>,
         idle_seconds: Option<f64>,
         max_total_pending_bytes: Option<i64>,
+        first_generation: u64,
+        frames_seen: u64,
     ) -> PyResult<Self> {
         let mut ports: Vec<u16> = Vec::new();
         for item in server_ports.try_iter()? {
@@ -408,9 +412,14 @@ impl FrameCore {
             idle_seconds,
             defer_gap_timeouts: service_clock,
         };
+        // A core that takes over from an earlier one continues its
+        // numbering: connection generations and the frame count stay
+        // unique and rising for the owner.
+        let counters = Counters::default();
+        counters.set(C::frames, frames_seen);
         Ok(Self {
             inner: Mutex::new(Inner {
-                manager: FlowManager::new(limits),
+                manager: FlowManager::new(limits, first_generation),
                 ports: PortSet::new(&ports),
                 wanted: OpcodeSet::none(),
                 windows: Windows::default(),
@@ -421,7 +430,7 @@ impl FrameCore {
                 out: Output::default(),
                 failed: false,
             }),
-            counters: Arc::new(Counters::default()),
+            counters: Arc::new(counters),
         })
     }
 

@@ -581,10 +581,12 @@ pub struct FlowManager {
 }
 
 impl FlowManager {
-    pub fn new(limits: Limits) -> Self {
+    /// `generations` is how many connections an earlier core numbered;
+    /// this one continues after them.
+    pub fn new(limits: Limits, generations: u64) -> Self {
         Self {
             flows: Vec::new(),
-            next_generation: 0,
+            next_generation: generations,
             limits,
         }
     }

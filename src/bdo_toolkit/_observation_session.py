@@ -249,6 +249,13 @@ class ObservationSession[T, S]:
     def _between_packets(self) -> None:
         """Called on the decode thread before each packet and each wait."""
 
+    def _check_capture(self) -> None:
+        """Raise when the capture has failed or stopped by itself."""
+        assert self._capture is not None
+        self._capture.raise_if_failed()
+        if not self._capture.running:
+            raise CaptureIntegrityError(f"{self._label} capture backend stopped unexpectedly")
+
     def _wait_seconds(self, *moments: float | None) -> float:
         """How long the worker may wait for a packet; ``moments`` are monotonic."""
         if self._next_due is None:
@@ -276,9 +283,7 @@ class ObservationSession[T, S]:
             deadline = time.monotonic() + self._seconds if self._seconds is not None else None
             next_stats = 0.0
             while not self._stop_requested.is_set():
-                self._capture.raise_if_failed()
-                if not self._capture.running:
-                    raise CaptureIntegrityError(f"{self._label} capture backend stopped unexpectedly")
+                self._check_capture()
                 if deadline is not None and time.monotonic() >= deadline:
                     with self._state_lock:
                         self._stop_reason = "duration"
