@@ -57,6 +57,10 @@ class FrameSource(Protocol):
 
     def set_wanted(self, opcodes: Iterable[int] | None) -> None: ...
 
+    def set_windows(self, windows: Iterable[tuple[int, int]] | None) -> None:
+        """``(opcode, count)``: after a frame with that opcode, the next
+        ``count`` frames of its connection are delivered, wanted or not."""
+
     def feed(self, link_type: int, timestamp: float, data: bytes) -> list[Any]: ...
 
     def service(self, now: float) -> list[Any]: ...
@@ -108,6 +112,7 @@ class RustFrameSource:
                                       max_flows=MAX_FLOWS, max_pending_segments=MAX_PENDING_SEGMENTS,
                                       max_pending_bytes=MAX_PENDING_BYTES, idle_seconds=idle_seconds)
         self.set_wanted = self._core.set_wanted
+        self.set_windows = self._core.set_windows
         self.service = self._core.service
         self.finish = self._core.finish
         self.progress = self._core.progress
@@ -149,6 +154,10 @@ class PythonFrame:
     opcode: int
     generation: int
     frames_seen: int
+    # It starts before the end of a frame found earlier.
+    behind: bool
+    # The latest timestamp of any frame of its connection so far.
+    flow_latest: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +200,12 @@ class _RecordingFlowManager(FlowManager):
     def __init__(self, ports: tuple[int, ...], *, live: bool, idle_seconds: float | None) -> None:
         self.records: list[Any] = []
         self.wanted: frozenset[int] | None = frozenset()
+        self.windows: dict[int, int] = {}
+        # Per connection: messages left in its window, the end of its
+        # furthest frame, its latest frame time, and the call (one packet,
+        # one service, the finish) that last framed a trigger.
+        self._delivery: dict[int, list[Any]] = {}
+        self.call = 0
         self.frames = 0
         self.latest_segment: float | None = None
         # True once the packet handler accepted a packet's headers.
@@ -217,11 +232,42 @@ class _RecordingFlowManager(FlowManager):
 
     def _framed(self, frame: BDOFrame) -> None:
         self.frames += 1
-        if self.wanted is None or frame.opcode in self.wanted:
-            self.records.append(PythonFrame(frame, frame.opcode, frame.context.flow_generation,
-                                            self.frames))
+        # The window is delivery only: it never changes where a frame
+        # begins, and it is counted on every frame, wanted or not.
+        generation, opcode = frame.context.flow_generation, frame.opcode
+        timestamp = frame.context.timestamp
+        state = self._delivery.get(generation)
+        if state is None:
+            state = self._delivery[generation] = [0, None, 0.0, 0]
+        start = frame.stream_sequence
+        behind = state[1] is not None and start is not None and start < state[1]
+        if not behind and start is not None:
+            state[1] = start + len(frame.message)
+        if timestamp > state[2]:
+            state[2] = timestamp
+        # Whatever else this call frames after a trigger is delivered too:
+        # the module cannot ask for more until the call returns.
+        inside = state[0] > 0 or state[3] == self.call
+        if state[0] > 0 and not behind:
+            # A repeated frame is delivered with the window but is not one
+            # of the messages that follow the trigger.
+            state[0] -= 1
+        after = self.windows.get(opcode, 0)
+        if after:
+            state[3] = self.call
+            if after > state[0]:
+                state[0] = after
+        if inside or self.wanted is None or opcode in self.wanted:
+            self.records.append(PythonFrame(frame, opcode, generation, self.frames, behind, state[2]))
 
     def _reset(self, flow: FlowKey, generation: int, resume_sequence: int) -> None:
+        # Bytes were lost: no window reaches across them.
+        state = self._delivery.get(generation)
+        if state is None:
+            state = self._delivery[generation] = [0, None, 0.0, 0]
+        state[0] = 0
+        if state[1] is None or state[1] < resume_sequence:
+            state[1] = resume_sequence
         self.records.append(PythonGap(generation, resume_sequence, self.frames))
 
     def _evicted(self) -> None:
@@ -232,6 +278,7 @@ class _RecordingFlowManager(FlowManager):
 
     def _closed(self, flow: FlowKey) -> None:
         generation = self._generations.pop(flow)
+        self._delivery.pop(generation, None)
         cause = self._close_cause
         if generation == self._evicting:
             cause, self._evicting = "evicted", None
@@ -245,6 +292,7 @@ class _RecordingFlowManager(FlowManager):
                             destination_port: int, sequence: int, payload: bytes, timestamp: float,
                             syn: bool = False, rst: bool = False, fin: bool = False) -> None:
         self.entered = True
+        self.call += 1
         self._close_cause = "rst" if rst else "fin"
         self._reopening = self._generations.get(
             FlowKey(source_ip, source_port, destination_ip, destination_port)) if syn else None
@@ -257,6 +305,7 @@ class _RecordingFlowManager(FlowManager):
                                    else max(self.latest_segment, timestamp))
 
     def service_gaps(self, now: float) -> int:
+        self.call += 1
         self._close_cause, self._reopening = "fin", None
         idle = self._idle_timeout
         if idle is not None:
@@ -270,6 +319,7 @@ class _RecordingFlowManager(FlowManager):
             self._idling = frozenset()
 
     def finish(self) -> None:
+        self.call += 1
         self._close_cause, self._reopening = "finish", None
         super().finish()
 
@@ -319,6 +369,9 @@ class PythonFrameSource:
 
     def set_wanted(self, opcodes: Iterable[int] | None) -> None:
         self._manager.wanted = None if opcodes is None else frozenset(opcodes)
+
+    def set_windows(self, windows: Iterable[tuple[int, int]] | None) -> None:
+        self._manager.windows = {opcode: count for opcode, count in windows or () if count > 0}
 
     def feed(self, link_type: int, timestamp: float, data: bytes) -> list[Any]:
         manager = self._manager

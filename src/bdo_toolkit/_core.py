@@ -27,7 +27,7 @@ from types import ModuleType
 from typing import Literal, Optional
 
 # Must equal ``_framecore.INTERFACE_VERSION``.
-INTERFACE_VERSION = 4
+INTERFACE_VERSION = 5
 
 _EXTENSION = "bdo_toolkit._framecore"
 CORE_ENVIRONMENT_VARIABLE = "BDO_TOOLKIT_CORE"

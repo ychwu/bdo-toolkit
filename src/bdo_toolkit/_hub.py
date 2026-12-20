@@ -54,8 +54,17 @@ class HubModule:
     used = False
 
     def opcodes(self) -> frozenset[int] | None:
-        """The opcodes to receive; ``None`` for every frame."""
+        """The opcodes to receive; ``None`` for every frame.
+
+        Asked again whenever the module calls ``FrameHub.refresh``.
+        """
         return None
+
+    def windows(self) -> Mapping[int, int]:
+        """Opcode to count: after a frame with that opcode, the next
+        ``count`` frames of its connection are also received. A window ends
+        at lost bytes and with its connection. Read once, at attachment."""
+        return {}
 
     def attached(self, hub: FrameHub, flows: Mapping[int, FlowKey]) -> None:
         """Attached; ``flows`` are the connections already open."""
@@ -102,6 +111,11 @@ class ModuleSlot:
     def __init__(self, module: HubModule, isolate: bool) -> None:
         self.module = module
         self.opcodes = module.opcodes()
+        self.windows = {opcode: count for opcode, count in module.windows().items() if count > 0}
+        # Messages left in this module's window, by connection, and the
+        # dispatch that last gave it a trigger there.
+        self.left: dict[int, int] = {}
+        self.trigger_call: dict[int, int] = {}
         self.error: Exception | None = None
         self.attached = True
         self._isolate = isolate
@@ -146,6 +160,15 @@ class FrameHub:
         self._slots: tuple[ModuleSlot, ...] = ()
         self._by_opcode: dict[int, tuple[ModuleSlot, ...]] = {}
         self._everything: tuple[ModuleSlot, ...] = ()
+        self._windowed: tuple[ModuleSlot, ...] = ()
+        # Of the frame being dispatched: does it repeat bytes its connection
+        # already passed, and the latest time of any frame of that
+        # connection, received by a module or not.
+        self.frame_behind = False
+        self.flow_latest = 0.0
+        # One per call of the source that can frame: a packet, a service,
+        # the finish.
+        self._call = 0
         self._source.set_wanted(())
 
     # Membership -----------------------------------------------------------
@@ -171,6 +194,15 @@ class FrameHub:
             if slot.error is None:
                 slot.call(slot.module.ended, None)
 
+    def refresh(self, module: HubModule) -> None:
+        """``module`` wants other opcodes from the next packet on."""
+        for slot in self._slots:
+            if slot.module is module:
+                opcodes = module.opcodes()
+                if opcodes != slot.opcodes:
+                    slot.opcodes = opcodes
+                    self._rebuild()
+
     def remove(self, module: HubModule) -> None:
         """Detach by module; harmless when it is not attached."""
         for slot in self._slots:
@@ -195,8 +227,16 @@ class FrameHub:
             for opcode in wanted
         }
         self._everything = everything
-        # Framing never depends on this set; it only saves copies.
+        self._windowed = tuple(slot for slot in self._slots if slot.windows)
+        # Framing never depends on these; they only save copies. The source
+        # delivers the widest window any module asked for, and each module
+        # is given its own.
         self._source.set_wanted(None if everything else wanted)
+        widest: dict[int, int] = {}
+        for slot in self._windowed:
+            for opcode, count in slot.windows.items():
+                widest[opcode] = max(count, widest.get(opcode, 0))
+        self._source.set_windows(tuple(widest.items()))
 
     def _run(self, slot: ModuleSlot, action: Callable[..., None], *args: Any) -> None:
         if slot.attached and not slot.call(action, *args):
@@ -266,13 +306,17 @@ class FrameHub:
 
     def _dispatch(self, records: list[Any], link_type: int = 1, data: bytes = b"") -> None:
         source, flows = self._source, self._flows
+        self._call += 1
         frame_type = source.frame
         for record in records:
             kind = type(record)
             if kind is frame_type:
                 self.messages = record.frames_seen
                 targets = self._by_opcode.get(record.opcode, self._everything)
+                if self._windowed:
+                    targets = self._with_windows(record, targets)
                 if targets:
+                    self.frame_behind, self.flow_latest = record.behind, record.flow_latest
                     frame = source.to_frame(record, flows[record.generation])
                     for slot in targets:
                         self._run(slot, slot.module.on_frame, frame)
@@ -285,6 +329,8 @@ class FrameHub:
                 self.messages = record.frames_seen
                 self.tcp_gap_resets += 1
                 self.gap_resume = record.resume_sequence
+                for slot in self._windowed:
+                    slot.left.pop(record.generation, None)
                 self._notify("on_gap", flows[record.generation], record.generation)
             elif kind is source.evicted:
                 self.messages = record.frames_seen
@@ -293,11 +339,45 @@ class FrameHub:
             elif kind is source.flow_close:
                 self.messages = record.frames_seen
                 flow = flows.pop(record.generation)
+                for slot in self._windowed:
+                    slot.left.pop(record.generation, None)
+                    slot.trigger_call.pop(record.generation, None)
                 self._notify("on_flow_close", flow, record.generation, record.cause)
             elif kind is source.rejected:
                 if not self._isolate:
                     raise source.rejection(record, link_type, data)
                 self.rejected += 1
+
+    def _with_windows(self, record: Any, targets: tuple[ModuleSlot, ...]) -> tuple[ModuleSlot, ...]:
+        """Count each module's own window; add the modules this frame is in.
+
+        The source counts the same way for the widest window, so every
+        frame inside a module's window reaches here whatever else is
+        attached, and a module's frames do not depend on its neighbours.
+        Besides the count, whatever the same call frames after a trigger is
+        inside: the module cannot ask for more until the call returns.
+        """
+        generation, opcode = record.generation, record.opcode
+        call = self._call
+        inside: list[ModuleSlot] = []
+        for slot in self._windowed:
+            left = slot.left.get(generation, 0)
+            if (left or slot.trigger_call.get(generation) == call) and slot not in targets:
+                inside.append(slot)
+            if left and not record.behind:
+                left -= 1
+            after = slot.windows.get(opcode, 0)
+            if after:
+                slot.trigger_call[generation] = call
+                if after > left:
+                    left = after
+            if left:
+                slot.left[generation] = left
+            else:
+                slot.left.pop(generation, None)
+        if not inside:
+            return targets
+        return tuple(slot for slot in self._slots if slot in targets or slot in inside)
 
     def _notify(self, method: str, *args: Any) -> None:
         for slot in self._slots:

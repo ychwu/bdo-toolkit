@@ -475,6 +475,7 @@ impl FlowState {
     fn record_gap(&mut self, resume: i64, cause: &'static str, env: &mut Env) {
         let lost = resume - self.next_sequence.unwrap_or(resume);
         self.framer.reset(self.generation, env);
+        self.framer.close_windows(resume);
         env.counters.inc(C::tcp_gap_resets);
         env.counters.inc(match cause {
             "timeout" => C::gap_timeout,

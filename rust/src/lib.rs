@@ -18,12 +18,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use counters::{Counters, C};
-use framer::{Env, OpcodeSet, Output, Record};
+use framer::{Env, OpcodeSet, Output, Record, Windows};
 use parse::{Parsed, PortSet};
 use reassembly::{FlowManager, Limits};
 
 /// Bumped whenever a record field, argument or meaning changes.
-const INTERFACE_VERSION: u32 = 4;
+const INTERFACE_VERSION: u32 = 5;
 
 pyo3::create_exception!(
     _framecore,
@@ -44,6 +44,8 @@ struct Frame {
     length: u16,
     message: Py<PyBytes>,
     standalone: bool,
+    behind: bool,
+    flow_latest: f64,
     frames_seen: u64,
 }
 
@@ -94,6 +96,9 @@ struct Inner {
     manager: FlowManager,
     ports: PortSet,
     wanted: OpcodeSet,
+    windows: Windows,
+    /// Calls that framed so far; see `Env::call`.
+    calls: u64,
     hints: OpcodeSet,
     service_clock: bool,
     /// Latest timestamp of any TCP segment from a server port.
@@ -119,9 +124,12 @@ impl Inner {
                 });
             }
             Parsed::Segment(segment) => {
+                self.calls += 1;
                 let mut env = Env {
                     out: &mut self.out,
                     wanted: &self.wanted,
+                    windows: &self.windows,
+                    call: self.calls,
                     hints: &self.hints,
                     counters,
                 };
@@ -170,6 +178,8 @@ fn records_to_python<'py>(py: Python<'py>, out: Output) -> PyResult<Bound<'py, P
                 start,
                 length,
                 standalone,
+                behind,
+                flow_latest,
                 frames_seen,
             } => {
                 let message = &out.arena[start..start + length];
@@ -185,6 +195,8 @@ fn records_to_python<'py>(py: Python<'py>, out: Output) -> PyResult<Bound<'py, P
                         length: length as u16,
                         message: PyBytes::new(py, message).unbind(),
                         standalone,
+                        behind,
+                        flow_latest,
                         frames_seen,
                     },
                 )?
@@ -401,6 +413,8 @@ impl FrameCore {
                 manager: FlowManager::new(limits),
                 ports: PortSet::new(&ports),
                 wanted: OpcodeSet::none(),
+                windows: Windows::default(),
+                calls: 0,
                 hints,
                 service_clock,
                 latest_segment: None,
@@ -420,6 +434,34 @@ impl FrameCore {
             None => OpcodeSet::everything(),
         };
         self.run(|inner, _| inner.wanted = wanted)
+    }
+
+    /// Replace the delivery windows: `(opcode, count)` pairs. After a frame
+    /// with one of these opcodes the next `count` frames of its connection
+    /// are delivered whether wanted or not. A window in progress keeps its
+    /// count; a gap ends it. Never changes where a boundary falls.
+    #[pyo3(signature = (windows))]
+    fn set_windows(&self, windows: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let mut counts = Vec::new();
+        if let Some(value) = windows {
+            for item in value.try_iter()? {
+                let (opcode, count): (i64, i64) = item?.extract().map_err(|_| {
+                    PyTypeError::new_err("a window must be an (opcode, count) pair of integers")
+                })?;
+                if !(0..=0xFFFF).contains(&opcode) {
+                    return Err(PyValueError::new_err(format!(
+                        "window opcode out of range: {opcode}"
+                    )));
+                }
+                if !(0..=0xFFFF).contains(&count) {
+                    return Err(PyValueError::new_err(format!(
+                        "window count out of range: {count}"
+                    )));
+                }
+                counts.push((opcode as u16, count as u32));
+            }
+        }
+        self.run(|inner, _| inner.windows = Windows::new(counts))
     }
 
     /// Replace the synchronisation hints: opcodes that count as already
@@ -476,9 +518,12 @@ impl FrameCore {
             if !inner.service_clock {
                 return None;
             }
+            inner.calls += 1;
             let mut env = Env {
                 out: &mut inner.out,
                 wanted: &inner.wanted,
+                windows: &inner.windows,
+                call: inner.calls,
                 hints: &inner.hints,
                 counters,
             };
@@ -497,9 +542,12 @@ impl FrameCore {
     /// End of input: drain every flow. Safe to call twice; the core stays usable.
     fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let out = self.run(|inner, counters| {
+            inner.calls += 1;
             let mut env = Env {
                 out: &mut inner.out,
                 wanted: &inner.wanted,
+                windows: &inner.windows,
+                call: inner.calls,
                 hints: &inner.hints,
                 counters,
             };

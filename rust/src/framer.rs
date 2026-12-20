@@ -88,6 +88,48 @@ impl OpcodeSet {
     }
 }
 
+/// Opcodes after which a connection's next messages are delivered whether
+/// wanted or not, and how many.
+#[derive(Default)]
+pub struct Windows {
+    counts: Vec<(u16, u32)>,
+}
+
+impl Windows {
+    pub fn new(mut counts: Vec<(u16, u32)>) -> Self {
+        counts.retain(|&(_, count)| count > 0);
+        Self { counts }
+    }
+
+    #[inline]
+    fn after(&self, opcode: u16) -> u32 {
+        // A handful of opcodes at most.
+        self.counts
+            .iter()
+            .filter(|&&(trigger, _)| trigger == opcode)
+            .map(|&(_, count)| count)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// What a connection remembers about every frame it found, delivered or
+/// not: four scalars, however much traffic passes.
+#[derive(Default, Clone, Copy)]
+struct Delivery {
+    /// Messages still to deliver after a trigger opcode.
+    window_left: u32,
+    /// The call (one packet, one service, the finish) in which a trigger
+    /// was last framed. Whatever else that call frames on the connection
+    /// is delivered too: the module cannot ask for more until it returns.
+    trigger_call: u64,
+    /// The end of the furthest frame; a frame that starts before it
+    /// repeats bytes the stream already passed.
+    frontier: Option<i64>,
+    /// The latest timestamp of any frame.
+    latest: f64,
+}
+
 pub enum Record {
     Frame {
         generation: u64,
@@ -98,6 +140,10 @@ pub enum Record {
         start: usize,
         length: usize,
         standalone: bool,
+        /// It starts before the end of a frame found earlier.
+        behind: bool,
+        /// The latest timestamp of any frame of its connection so far.
+        flow_latest: f64,
         /// Frames found so far, wanted or not, this one included.
         frames_seen: u64,
     },
@@ -144,6 +190,9 @@ pub struct Output {
 pub struct Env<'a> {
     pub out: &'a mut Output,
     pub wanted: &'a OpcodeSet,
+    pub windows: &'a Windows,
+    /// Which call this is; never zero.
+    pub call: u64,
     pub hints: &'a OpcodeSet,
     pub counters: &'a Counters,
 }
@@ -247,6 +296,7 @@ pub struct Framer {
     segment_ends: VecDeque<(u64, f64)>,
     /// Framing one retransmitted segment for `scan_standalone`.
     standalone: bool,
+    delivery: Delivery,
 }
 
 impl Framer {
@@ -278,6 +328,15 @@ impl Framer {
         self.framed_stream_start = None;
         self.restart_search();
         self.fed_since_reset = false;
+    }
+
+    /// Bytes were lost before `resume`: no window reaches across them.
+    pub fn close_windows(&mut self, resume: i64) {
+        self.delivery.window_left = 0;
+        self.delivery.frontier = Some(match self.delivery.frontier {
+            Some(frontier) if frontier > resume => frontier,
+            _ => resume,
+        });
     }
 
     /// The connection is over: no more evidence will arrive.
@@ -370,12 +429,14 @@ impl Framer {
             standalone: true,
             seen: std::mem::take(&mut self.seen),
             frame_index: self.frame_index,
+            delivery: self.delivery,
             ..Framer::default()
         };
         probe.feed(data, context, env);
         probe.finish(context.generation, env);
         self.seen = std::mem::take(&mut probe.seen);
         self.frame_index = probe.frame_index;
+        self.delivery = probe.delivery;
     }
 
     fn discard_prefix(&mut self, byte_count: usize) {
@@ -452,7 +513,33 @@ impl Framer {
         } else {
             env.counters.add(C::bytes_framed, message.len() as u64);
         }
-        if env.wanted.all || env.wanted.contains(opcode) {
+        // The window is delivery only: it never changes where a frame
+        // begins, and it is counted on every frame, wanted or not.
+        let delivery = &mut self.delivery;
+        let behind = delivery
+            .frontier
+            .is_some_and(|frontier| stream_sequence < frontier);
+        if !behind {
+            delivery.frontier = Some(stream_sequence + message.len() as i64);
+        }
+        if timestamp > delivery.latest {
+            delivery.latest = timestamp;
+        }
+        let flow_latest = delivery.latest;
+        let inside = delivery.window_left > 0 || delivery.trigger_call == env.call;
+        if delivery.window_left > 0 && !behind {
+            // A repeated frame is delivered with the window but is not
+            // one of the messages that follow the trigger.
+            delivery.window_left -= 1;
+        }
+        let after = env.windows.after(opcode);
+        if after > 0 {
+            delivery.trigger_call = env.call;
+            if after > delivery.window_left {
+                delivery.window_left = after;
+            }
+        }
+        if inside || env.wanted.all || env.wanted.contains(opcode) {
             env.counters.inc(C::frames_delivered);
             let start = env.out.arena.len();
             env.out.arena.extend_from_slice(message);
@@ -464,6 +551,8 @@ impl Framer {
                 start,
                 length: message.len(),
                 standalone,
+                behind,
+                flow_latest,
                 frames_seen: env.counters.get(C::frames),
             });
         } else {
