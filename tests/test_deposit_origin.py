@@ -64,7 +64,6 @@ def test_closed_flow_histories_are_released_across_long_sessions():
     assert tracker._observed_chains == set()
     assert tracker._manual._manual_candidates == {}
     assert tracker._manual._manual_candidate_bytes == 0
-    assert tracker._discovery._companion_discoveries == {}
 
 # Worker deposits span BOTH storage-delta context modes (05 and 20).
 WORKER_FIXTURES = [
@@ -244,7 +243,7 @@ def _tracker(emitted):
     )
 
 
-def test_discovery_reuses_negative_matches_but_rechecks_overlapping_bytes(monkeypatch):
+def _count_discoveries(monkeypatch):
     calls = []
 
     def counted_discovery(**kwargs):
@@ -252,9 +251,14 @@ def test_discovery_reuses_negative_matches_but_rechecks_overlapping_bytes(monkey
         return discover_companion_observation(**kwargs)
 
     monkeypatch.setattr(
-        "bdo_toolkit._origin.discovery.discover_companion_observation",
+        "bdo_toolkit._origin.tracker.discover_companion_observation",
         counted_discovery,
     )
+    return calls
+
+
+def test_each_later_message_is_read_once(monkeypatch):
+    calls = _count_discoveries(monkeypatch)
     emitted = []
     tracker = _tracker(emitted)
     delta, first, second = _worker_chain()
@@ -263,32 +267,56 @@ def test_discovery_reuses_negative_matches_but_rechecks_overlapping_bytes(monkey
     missing_token = bytearray(first.message)
     missing_token[36:44] = b"\x00" * 8
     frames = [replace(first, message=bytes(missing_token)), second]
-    tracker.begin_frames(frames)
-    assert len(calls) == 1
     for _ in range(10):
         tracker.begin_frames(frames)
-    assert len(calls) == 1
+    # Only one of the two holds the operation's token: no pair to examine,
+    # however often the same frames are shown.
+    assert calls == []
+    pending = tracker._pending[0]
+    assert pending.scan is not None and pending.scan.read == 2
     assert emitted == []
 
-    # The newest bytes at that position now supply a real chain. A
-    # sequence-only cache would incorrectly keep the earlier negative result.
+    # A message already read is not read again, even if other bytes are
+    # shown at its position. A stream never changes the bytes at a position.
     tracker.begin_frames([first])
-    assert len(calls) == 2
+    assert calls == []
+    tracker.finalize_all()
+    assert [event.source for event in emitted] == [None]
+
+
+def test_a_pair_is_examined_once_and_a_complete_window_closes(monkeypatch):
+    calls = _count_discoveries(monkeypatch)
+    emitted = []
+    tracker = _tracker(emitted)
+    delta, first, second = _worker_chain()
+    tracker.observe_frame(delta)
+    tracker.register(_storage_event(message_length=80))
+    # Two fillers first, so the pair is not adjacent and waits for the
+    # window to close.
+    filler = b"\x09\x00\x00\x77\x66" + bytes(4)
+    position = 1080
+    frames = []
+    for message in (filler, first.message, filler, second.message):
+        frames.append(BDOFrame(len(frames) + 1, message, PacketContext(1000.0, FLOW), position))
+        position += len(message)
+    tracker.begin_frames(frames)
+    assert len(calls) == 1 and emitted == []
+    for _ in range(5):
+        tracker.begin_frames(frames)
+    assert len(calls) == 1
+    more = []
+    for _ in range(28):
+        more.append(BDOFrame(len(more) + 9, filler, PacketContext(1000.0, FLOW), position))
+        position += len(filler)
+    tracker.begin_frames(more)
+    assert len(calls) == 1
     assert [event.source for event in emitted] == ["Worker Production"]
 
 
 @pytest.mark.parametrize("reused_token", [False, True])
-@pytest.mark.parametrize("entry_limit, byte_limit", [
-    (0, 0), (4096, 64), (1, 2 * 1024 * 1024), (4096, 180),
-    (4096, 2 * 1024 * 1024),
-])
-def test_discovery_cache_pressure_preserves_late_storage_ownership(
-    reused_token, entry_limit, byte_limit,
-):
+def test_a_late_storage_boundary_keeps_ownership_provisional(reused_token):
     emitted = []
     tracker = _tracker(emitted)
-    tracker._discovery.COMPANION_DISCOVERY_CACHE_LIMIT = entry_limit
-    tracker._discovery.COMPANION_DISCOVERY_CACHE_BYTES = byte_limit
     delta_a, first, second = _worker_chain()
     token_b = (
         delta_a.message[18:26] if reused_token
@@ -308,31 +336,14 @@ def test_discovery_cache_pressure_preserves_late_storage_ownership(
         _storage_event(item_id=7003, seq=1080, message_length=80),
         raw_message=delta_b.message,
     )
-    assert len(tracker._discovery._companion_discoveries) <= entry_limit
-    assert tracker._discovery._companion_discovery_bytes <= byte_limit
-    assert tracker._discovery._companion_discovery_bytes == sum(
-        size for _observation, size in tracker._discovery._companion_discoveries.values()
-    )
     tracker.finalize_all()
     assert {event.item_id: event.source for event in emitted} == {
         7002: None if reused_token else "Worker Production",
         7003: None,
     }
-    assert tracker._discovery._companion_discoveries == {}
-    assert tracker._discovery._companion_discovery_bytes == 0
 
 
-def test_cached_discovery_preserves_independent_operation_and_flow_identity(monkeypatch):
-    calls = []
-
-    def counted_discovery(**kwargs):
-        calls.append(None)
-        return discover_companion_observation(**kwargs)
-
-    monkeypatch.setattr(
-        "bdo_toolkit._origin.discovery.discover_companion_observation",
-        counted_discovery,
-    )
+def test_equal_bytes_keep_independent_operation_and_flow_identity():
     emitted = []
     observations = []
     tracker = DepositOriginTracker(
@@ -354,36 +365,46 @@ def test_cached_discovery_preserves_independent_operation_and_flow_identity(monk
         tracker.register(event, raw_message=delta.message)
         tracker.observe_frame(replace(first, context=context))
         tracker.observe_frame(replace(second, context=context))
-    assert len(calls) == 1
     assert [(o.flow, o.stream_sequence, o.timestamp) for o in observations] == identities
     assert len({o.observation_id for o in observations}) == 3
     assert [event.source for event in emitted] == ["Worker Production"] * 3
-    assert tracker._discovery._companion_discoveries
-    tracker.close_flow(other_flow)
-    assert tracker._discovery._companion_discoveries == {}
-    assert tracker._discovery._companion_discovery_bytes == 0
 
 
-def test_discovery_cache_key_preserves_prefix_boundary_and_frame_validation():
-    tracker = _tracker([])
+@pytest.mark.parametrize("seed", range(20))
+def test_the_token_filter_never_hides_a_pair_discovery_would_find(seed):
+    """The search looks at a pair only if both hold one of the storage
+    message's eligible tokens. That must be true of every pair the full
+    three-message check accepts, whatever the prefix boundary."""
+    import random
+
+    rng = random.Random(f"token-filter-{seed}")
     delta, first, second = _worker_chain()
-    tracker.register(_storage_event(message_length=80), raw_message=delta.message)
-    pending = tracker._pending[0]
-    for message, boundary in (
-        (delta.message, 37),
-        (delta.message, 20),  # Cuts the token, even with otherwise identical bytes.
-        (delta.message[:-1], 37),  # Same prefix but inconsistent declared length.
-        (delta.message, 37),
-    ):
-        actual = tracker._discovery.discover(
-            pending, message, first.message, second.message, boundary,
-        )
-        expected = discover_companion_observation(
-            delta_message=message, first_message=first.message,
-            second_message=second.message, timestamp=1000.0, flow=FLOW,
+    for _ in range(200):
+        messages = []
+        for source in (delta.message, first.message, second.message):
+            message = bytearray(source)
+            if rng.random() < 0.5:
+                at = rng.randrange(5, len(message))
+                message[at] = rng.randrange(256)
+            if rng.random() < 0.2:
+                # Plant the delta's bytes somewhere else.
+                at = rng.randrange(5, len(message) - 8)
+                start = rng.randrange(5, 60)
+                message[at:at + 8] = delta.message[start:start + 8]
+            messages.append(bytes(message))
+        boundary = rng.choice((12, 13, 20, 26, 37, 60, 80, 81))
+        found = discover_companion_observation(
+            delta_message=messages[0], first_message=messages[1],
+            second_message=messages[2], timestamp=1000.0, flow=FLOW,
             stream_sequence=1000, delta_prefix_end=boundary,
         )
-        assert actual == expected
+        tokens = DepositOriginTracker._eligible_tokens(messages[0], boundary)
+        held = [
+            {token for token in tokens if message.find(token, 5) >= 0}
+            for message in messages[1:]
+        ]
+        if found is not None:
+            assert held[0] & held[1]
 
 
 def _instance_manual_tracker(emitted):
