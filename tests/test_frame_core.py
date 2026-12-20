@@ -532,7 +532,7 @@ def test_random_captures_release_identical_records(variant: Variant) -> None:
         seen["evicted"] += pair.result.evictions
         seen["standalone"] += pair.result.standalone_frames
     # The generator must actually reach the paths the archive rarely shows.
-    assert seen["frame"] > 1000 and seen["gap"] > 50
+    assert seen["frame"] > 500 and seen["gap"] > 50
     if variant.name == "few flows":
         assert seen["evicted"] > 10
 

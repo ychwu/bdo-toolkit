@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from collections import deque
 from typing import Callable, Iterable, Optional
 
 from ._record_geometry import fields_fit_record, infer_repeat_stride, uniform_stride
@@ -326,17 +326,52 @@ def _configured_message_length_matches_spec(
     return extra_records_length >= 0 and extra_records_length % spec.repeat_stride == 0
 
 
-class FrameCollectorScanner:
-    """Collect generic length-framed BDO messages with midstream recovery.
+# One chain of length fields that has not been disproven, as a list.
+_POINTS = 0  # evidence so far
+_ORIGIN = 1  # where the chain began; never moves, so it says which is older
+_EVIDENCED = 2  # the first boundary from which the chain is proven, or -1
+_LAST = 3  # start of the chain's last frame
+_COUNTED = 4  # 1 if that frame's own header counted as evidence
+_HELD_FROM = 5  # the chain's first boundary whose bytes are still held
+_FRAMES = 6  # frames so far
+_BORN_AT_EDGE = 7  # 1 if the chain began at a segment edge
+_CONTESTED = 8  # the last boundary where it beat a chain that may be the stream's
+_BORN_SEGMENT = 9  # segments fed before the edge it began at
 
-    A live capture can attach in the middle of an established application
-    frame.  In that state the first two bytes are arbitrary payload, not a
-    trustworthy length.  Known target opcodes provide an immediate anchor;
-    opcode-free calibration instead waits for two consecutive complete frame
-    boundaries (or one exact standalone frame) before declaring sync.
+
+def _chain(position: int) -> list[int]:
+    return [0, position, -1, position, 0, position, 0, 0, 0, 0]
+
+
+def _chain_at_edge(position: int, segments: int) -> list[int]:
+    return [1, position, -1, position, 0, position, 0, 1, 0, segments]
+
+
+class FrameCollectorScanner:
+    """Collect length-framed BDO messages from one reassembled stream.
+
+    At a known message boundary every length field is trusted. When the
+    boundary is not known (the stream was joined inside a connection, or
+    bytes were lost) a length field alone proves nothing, so the scanner
+    follows every chain of length fields at once and delivers nothing until
+    one chain is proven. Two things count as evidence for a chain: one of
+    its boundaries falls on a TCP segment edge, or one of its frames carries
+    a flag and opcode this connection has already shown in a proven frame.
+    A chain with ``_PROOF_POINTS`` of them is proven, and so is one that
+    runs from the first byte after a start or gap to the end of one of the
+    first segments. The messages held so far are then delivered, each with the context of the segment that
+    completed it.
     """
 
-    _MAX_UNSYNCHRONIZED_BUFFER = MAX_TARGET_MESSAGE_LENGTH + 4
+    _PROOF_POINTS = 3
+    # A chain that began at a segment edge and meets another within this
+    # many segments is taken to have begun on a boundary.
+    _BIRTH_SEGMENTS = 4
+    # At a gap or the end of the connection no more evidence can arrive.
+    _FLUSH_POINTS = 2
+    # Unproven bytes held so that a chain proven late still has its messages.
+    _MAX_HELD_BYTES = 8 * 1024 * 1024
+    _MAX_HELD_SEGMENTS = 8192
 
     def __init__(
         self,
@@ -344,28 +379,49 @@ class FrameCollectorScanner:
         known_opcodes: Iterable[int] = (),
     ) -> None:
         self._callback = callback
+        # Opcodes counted as already seen on every connection.
         self._known_opcodes = frozenset(known_opcodes)
         self._buffer = bytearray()
         self._buffer_start_sequence: Optional[int] = None
         self._frame_index = 0
         self._synchronized = False
         self._framed_stream_start: Optional[int] = None
-        self._target_starts: list[int] = []
+        # Headers of proven frames: flag << 16 | opcode.
+        self._seen: set[int] = set()
+        # The search for a boundary. Offsets count stream bytes this scanner
+        # was fed and never go back; ``_base`` is the offset of ``_buffer[0]``.
+        self._base = 0
+        self._position = 0
+        self._resume = 0
+        self._at_segment_start = True
+        # Offset of the first byte after a start or gap, while the search
+        # that began there goes on; segments searched so far.
+        self._first_byte = -1
+        self._segments = 0
+        # Boundary -> the best chain that ends a frame there.
+        self._chains: dict[int, list[int]] = {}
+        self._segment_ends: deque[tuple[int, PacketContext]] = deque()
 
     def reset(self) -> None:
+        """Bytes were lost: deliver what is proven enough, then start over."""
+        self._flush()
+        self._base += len(self._buffer)
         self._buffer.clear()
         self._buffer_start_sequence = None
         self._synchronized = False
         self._framed_stream_start = None
-        self._target_starts.clear()
+        self._restart_search()
+        self._at_segment_start = True
 
-    def crosses_target_boundary(self, start: int, end: int) -> bool:
-        """Does this candidate straddle a target framed during the current feed?"""
-        if self._framed_stream_start is None or start < self._framed_stream_start:
-            # A midstream anchor cannot disprove an earlier unframed prefix.
-            return False
-        index = bisect_right(self._target_starts, start)
-        return index < len(self._target_starts) and self._target_starts[index] < end
+    def finish(self) -> None:
+        """The connection is over: no more evidence will arrive."""
+        self.reset()
+
+    def start_at_boundary(self) -> None:
+        """The next byte fed is the first of the connection (a SYN was seen)."""
+        if not self._buffer:
+            self._synchronized = True
+            self._at_segment_start = False
 
     def can_anchor_at_start(self, data: bytes) -> bool:
         """Return whether byte zero is an evidence-backed frame boundary."""
@@ -390,138 +446,315 @@ class FrameCollectorScanner:
         )
 
     def feed(self, data: bytes, context: PacketContext) -> None:
-        self._target_starts.clear()
         if not data:
             return
         if not self._buffer:
             self._buffer_start_sequence = context.stream_start
+        if self._at_segment_start:
+            # The first byte after a gap or a midstream start begins a segment.
+            self._at_segment_start = False
+            start = self._base + len(self._buffer)
+            self._first_byte = start
+            self._chains[start] = _chain_at_edge(start, self._segments)
         self._buffer.extend(data)
-        self._scan(context, remember_targets=bool(self._known_opcodes))
+        if self._synchronized:
+            self._scan(context)
+        else:
+            self._search(context)
 
     def scan_standalone(self, data: bytes, context: PacketContext) -> None:
+        """Frame retransmitted bytes from before the first byte in the stream.
+
+        They are judged as a stream of their own that ends at once: one
+        segment, delivered if a chain fills it exactly or has the evidence
+        ``_flush`` asks for.
+        """
         if not data:
             return
-        if (
-            self._framed_stream_start is not None
-            and context.stream_start is not None
-        ):
-            # Reassembly calls this only for already-delivered overlap bytes.
-            # They must not acquire new boundaries when a retransmission cuts
-            # into an outer frame. Only an earlier, previously unframed prefix
-            # is eligible for independent recovery.
-            prefix_length = self._framed_stream_start - context.stream_start
+        # Bytes the stream already holds must not gain new boundaries when a
+        # retransmission cuts into an outer frame: neither framed bytes nor
+        # held ones. Only an earlier prefix can be recovered by itself.
+        stream_start = self._framed_stream_start
+        if stream_start is None and self._buffer:
+            stream_start = self._buffer_start_sequence
+        if stream_start is not None and context.stream_start is not None:
+            prefix_length = stream_start - context.stream_start
             if prefix_length <= 0:
                 return
             data = data[:prefix_length]
-        saved_buffer = self._buffer
-        saved_buffer_start_sequence = self._buffer_start_sequence
-        saved_synchronized = self._synchronized
-        saved_framed_stream_start = self._framed_stream_start
-        self._buffer = bytearray(data)
-        self._buffer_start_sequence = context.stream_start
-        self._synchronized = False
-        try:
-            self._scan(context)
-        finally:
-            self._buffer = saved_buffer
-            self._buffer_start_sequence = saved_buffer_start_sequence
-            self._synchronized = saved_synchronized
-            self._framed_stream_start = saved_framed_stream_start
+        probe = FrameCollectorScanner(self._callback, self._known_opcodes)
+        probe._seen = self._seen
+        probe._frame_index = self._frame_index
+        probe.feed(bytes(data), context)
+        probe.finish()
+        self._frame_index = probe._frame_index
 
     def _discard_prefix(self, byte_count: int) -> None:
         if byte_count <= 0:
             return
         del self._buffer[:byte_count]
+        self._base += byte_count
         if self._buffer_start_sequence is not None:
             self._buffer_start_sequence += byte_count
         if not self._buffer:
             self._buffer_start_sequence = None
 
-    def _scan(self, context: PacketContext, *, remember_targets: bool = False) -> None:
-        while len(self._buffer) >= 5:
-            if not self._synchronized:
-                candidate_start = self._find_synchronization_candidate()
-                if candidate_start is None:
-                    self._bound_unsynchronized_buffer()
-                    return
-                if candidate_start:
-                    self._discard_prefix(candidate_start)
-                self._synchronized = True
-                if self._framed_stream_start is None:
-                    self._framed_stream_start = self._buffer_start_sequence
+    def _restart_search(self) -> None:
+        self._chains.clear()
+        self._segment_ends.clear()
+        self._position = self._resume = self._base
+        self._first_byte = -1
 
-            message_length = int.from_bytes(self._buffer[0:2], "little")
-            if not 5 <= message_length <= MAX_TARGET_MESSAGE_LENGTH:
+    def _emit(self, length: int, context: PacketContext) -> None:
+        buffer = self._buffer
+        frame = BDOFrame(
+            index=self._frame_index,
+            message=bytes(buffer[:length]),
+            context=context,
+            stream_sequence=self._buffer_start_sequence,
+        )
+        self._frame_index += 1
+        self._seen.add(buffer[2] << 16 | buffer[4] << 8 | buffer[3])
+        if self._framed_stream_start is None:
+            self._framed_stream_start = self._buffer_start_sequence
+        self._callback(frame)
+
+    def _scan(self, context: PacketContext) -> None:
+        """Frame from a proven boundary."""
+        buffer = self._buffer
+        while len(buffer) >= 5:
+            length = buffer[0] | buffer[1] << 8
+            if length < 5:
+                # No message is this short, so the boundary was lost. Look
+                # again from the next byte, with nothing taken on trust.
                 self._synchronized = False
                 self._discard_prefix(1)
-                continue
-
-            if message_length > len(self._buffer):
-                # Fragmentation is normal after a boundary has been proven.
-                # Do not reinterpret item bytes inside this incomplete frame
-                # as a later opcode anchor; FlowManager.reset() explicitly
-                # drops synchronization after a real TCP gap.
+                self._restart_search()
+                self._search(context)
                 return
+            if length > len(buffer):
+                # Fragmentation is normal after a boundary has been proven.
+                # Bytes inside this incomplete frame are never read as a
+                # header; only a gap or an impossible length ends the trust.
+                return
+            self._emit(length, context)
+            self._discard_prefix(length)
 
-            message = bytes(self._buffer[:message_length])
-            frame = BDOFrame(
-                index=self._frame_index,
-                message=message,
-                context=context,
-                stream_sequence=self._buffer_start_sequence,
+    def _search(self, context: PacketContext) -> None:
+        """Follow every chain of length fields through the new bytes."""
+        buffer, chains = self._buffer, self._chains
+        seen, hints = self._seen, self._known_opcodes
+        base = self._base
+        end = base + len(buffer)
+        self._segment_ends.append((end, context))
+        self._segments += 1
+        position = self._position
+        proof = self._PROOF_POINTS
+        early = self._resume + MAX_TARGET_MESSAGE_LENGTH
+        last_header = end - 5
+        while position <= last_header:
+            index = position - base
+            length = buffer[index] | buffer[index + 1] << 8
+            if length < 5:
+                # No chain continues here, and none starts.
+                chains.pop(position, None)
+                position += 1
+                continue
+            chain = chains.pop(position, None)
+            if chain is None:
+                chain = _chain(position)
+            else:
+                chain[_LAST] = position
+                chain[_COUNTED] = 0
+            chain[_FRAMES] += 1
+            opcode = buffer[index + 3] | buffer[index + 4] << 8
+            if (buffer[index + 2] << 16 | opcode) in seen or opcode in hints:
+                chain[_POINTS] += 1
+                chain[_COUNTED] = 1
+                if chain[_EVIDENCED] < 0:
+                    chain[_EVIDENCED] = position
+                if chain[_POINTS] >= proof:
+                    self._commit(chain, position)
+                    self._scan(context)
+                    return
+            target = position + length
+            other = chains.get(target)
+            if other is None:
+                chains[target] = chain
+            else:
+                chains[target] = self._meeting(chain, other, target, early)
+            position += 1
+        self._position = position
+        # This segment ends here: evidence for a chain with a boundary here.
+        chain = chains.get(end)
+        if chain is None:
+            chains[end] = _chain_at_edge(end, self._segments)
+        else:
+            # A chain from a false start rarely meets a segment edge, and
+            # then mostly far on. One that began at an edge and meets
+            # another this soon began on a boundary.
+            since_birth = self._segments - chain[_BORN_SEGMENT]
+            near = (
+                chain[_BORN_AT_EDGE]
+                and chain[_EVIDENCED] < 0
+                and since_birth <= self._BIRTH_SEGMENTS
             )
-            self._frame_index += 1
-            if (
-                remember_targets
-                and frame.stream_sequence is not None
-                and frame.flag == 0
-                and frame.opcode in self._known_opcodes
+            chain[_POINTS] += 1
+            chain[_LAST] = end
+            chain[_COUNTED] = 0
+            if chain[_EVIDENCED] < 0:
+                chain[_EVIDENCED] = chain[_ORIGIN] if near else end
+            if chain[_POINTS] >= proof or (
+                # From the first byte after a start or gap: no other chain
+                # had that edge, so the one meeting is enough.
+                near and chain[_ORIGIN] == self._first_byte
             ):
-                self._target_starts.append(frame.stream_sequence)
-            self._callback(frame)
-            self._discard_prefix(message_length)
+                del chains[end]
+                self._commit(chain, end)
+                return
+        self._bound_held_bytes()
 
-    def _find_synchronization_candidate(
-        self,
-        *,
-        start_at: int = 0,
-    ) -> Optional[int]:
-        """Return the earliest defensible frame boundary in the buffer."""
-        limit = len(self._buffer) - 4
-        for start in range(start_at, max(start_at, limit)):
-            first_length = int.from_bytes(self._buffer[start : start + 2], "little")
-            if not 5 <= first_length <= MAX_TARGET_MESSAGE_LENGTH:
+    @staticmethod
+    def _meeting(
+        chain: list[int], other: list[int], target: int, early: int
+    ) -> list[int]:
+        """Two frames end at ``target``: which chain goes on from there?
+
+        At most one is the stream's. Two more points of evidence decide it;
+        one point is too often chance. Otherwise the chain that began
+        earlier wins: a run of nested records begins inside the message
+        that holds it. The exception is a chain that began inside a cut
+        message, before the stream's own could: of two chains that began
+        within one maximum message of where the search started, neither
+        inside the other's last frame, one with over twice the frames wins.
+        Evidence here is what a chain had before this frame, less the edge
+        it began at. The winner keeps the better score.
+        """
+        mine = chain[_POINTS] - chain[_COUNTED] - chain[_BORN_AT_EDGE]
+        theirs = other[_POINTS] - other[_COUNTED] - other[_BORN_AT_EDGE]
+        older, younger = (chain, other) if chain[_ORIGIN] < other[_ORIGIN] else (other, chain)
+        # A chain that began inside the older one's last frame may be a run
+        # of records in that message.
+        nested = younger[_ORIGIN] > older[_LAST]
+        if mine - theirs >= 2 or theirs - mine >= 2:
+            winner = chain if mine > theirs else other
+            doubt = not nested
+        elif (
+            not nested
+            and younger[_ORIGIN] <= early
+            and younger[_FRAMES] >= 2 * older[_FRAMES] + 2
+        ):
+            winner = younger
+            doubt = False
+        else:
+            winner = older
+            doubt = not nested and older[_FRAMES] < 2 * younger[_FRAMES] + 2
+        loser = other if winner is chain else chain
+        if loser[_POINTS] > winner[_POINTS]:
+            winner[_POINTS] = loser[_POINTS]
+        if doubt and loser[_ORIGIN] <= early:
+            # The loser is old enough to be the stream's own and was not
+            # clearly outnumbered: what the winner held before this
+            # boundary is in doubt.
+            winner[_CONTESTED] = target
+        return winner
+
+    def _commit(self, chain: list[int], boundary: int) -> None:
+        """Deliver the proven chain's held messages and frame on from ``boundary``.
+
+        The chain is proven from its first evidence on. So is any part more
+        than one maximum message after the point where the search began and
+        after the last boundary where it beat a chain that may have been the
+        stream's own: a chain that began inside a cut message has met the
+        stream's own by then. Earlier held messages are delivered only as
+        far back as each carries a flag and opcode the proven part, or the
+        connection before it, also shows; the first one that does not ends
+        it.
+        """
+        evidenced, held_from = chain[_EVIDENCED], chain[_HELD_FROM]
+        buffer, ends = self._buffer, self._segment_ends
+        seen, hints = self._seen, self._known_opcodes
+        if held_from < self._base:
+            held_from = boundary
+        self._discard_prefix(held_from - self._base)
+        base = self._base
+        proven_from = max(chain[_CONTESTED], self._resume + MAX_TARGET_MESSAGE_LENGTH)
+        if 0 <= evidenced < proven_from:
+            proven_from = evidenced
+        unproven: list[tuple[int, int, int]] = []
+        shown: set[int] = set()
+        position = base
+        while position < boundary:
+            index = position - base
+            length = buffer[index] | buffer[index + 1] << 8
+            header = buffer[index + 2] << 16 | buffer[index + 4] << 8 | buffer[index + 3]
+            if position < proven_from:
+                unproven.append((position, length, header))
+            else:
+                shown.add(header)
+            position += length
+        deliver_from = base
+        for position, length, header in unproven:
+            if not (header in shown or header in seen or header & 0xFFFF in hints):
+                deliver_from = position + length
+        while self._base < boundary:
+            position = self._base
+            length = buffer[0] | buffer[1] << 8
+            if position >= deliver_from:
+                finished = position + length
+                while ends[0][0] < finished:
+                    ends.popleft()
+                self._emit(length, ends[0][1])
+            self._discard_prefix(length)
+        self._synchronized = True
+        self._restart_search()
+
+    def _flush(self) -> None:
+        """Deliver the best unproven chain if two things speak for it."""
+        if self._synchronized or not self._buffer:
+            return
+        end = self._base + len(self._buffer)
+        best: Optional[tuple[list[int], int]] = None
+        for target, chain in self._chains.items():
+            boundary = target if target <= end else chain[_LAST]
+            if chain[_POINTS] < self._FLUSH_POINTS or chain[_HELD_FROM] >= boundary:
                 continue
-            first_end = start + first_length
-            if first_end > len(self._buffer):
+            if best is None or (chain[_POINTS], -chain[_ORIGIN]) > (
+                best[0][_POINTS],
+                -best[0][_ORIGIN],
+            ):
+                best = (chain, boundary)
+        if best is not None:
+            self._commit(*best)
+            self._synchronized = False
+
+    def _bound_held_bytes(self) -> None:
+        """Keep the held bytes and segments within their limits."""
+        buffer, ends = self._buffer, self._segment_ends
+        drop = len(buffer) - self._MAX_HELD_BYTES
+        if drop <= MAX_TARGET_MESSAGE_LENGTH:
+            drop = 0
+        if len(ends) > self._MAX_HELD_SEGMENTS + 512:
+            oldest_kept = ends[len(ends) - self._MAX_HELD_SEGMENTS - 1][0]
+            drop = max(drop, oldest_kept - self._base)
+        if drop <= 0:
+            return
+        base = self._base
+        new_base = base + drop
+        for target, chain in self._chains.items():
+            # A chain that began in the bytes now dropped keeps its messages
+            # from its first boundary that is still held.
+            at = chain[_HELD_FROM]
+            if at >= new_base:
                 continue
-
-            opcode = int.from_bytes(self._buffer[start + 3 : start + 5], "little")
-            if opcode in self._known_opcodes:
-                return start
-
-            # Preserve exact standalone/single-frame collection when capture
-            # begins at a real boundary.  A candidate found after discarded
-            # prefix bytes still needs stronger evidence.
-            if start == 0 and first_end == len(self._buffer):
-                return start
-
-            if first_end + 5 <= len(self._buffer):
-                second_length = int.from_bytes(
-                    self._buffer[first_end : first_end + 2], "little"
-                )
-                if (
-                    5 <= second_length <= MAX_TARGET_MESSAGE_LENGTH
-                    and first_end + second_length <= len(self._buffer)
-                ):
-                    return start
-        return None
-
-    def _bound_unsynchronized_buffer(self) -> None:
-        """Retain at most one maximum frame plus a split header."""
-        excess = len(self._buffer) - self._MAX_UNSYNCHRONIZED_BUFFER
-        if excess > 0:
-            self._discard_prefix(excess)
+            last = chain[_LAST]
+            while at < new_base and at < last:
+                index = at - base
+                at += buffer[index] | buffer[index + 1] << 8
+            chain[_HELD_FROM] = at if at >= new_base else target
+        self._discard_prefix(drop)
+        while ends and ends[0][0] <= new_base:
+            ends.popleft()
 
 
 def _message_length_matches_spec(spec: EventSpec, message_length: int) -> bool:

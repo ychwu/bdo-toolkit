@@ -23,7 +23,7 @@ use parse::{Parsed, PortSet};
 use reassembly::{FlowManager, Limits};
 
 /// Bumped whenever a record field, argument or meaning changes.
-const INTERFACE_VERSION: u32 = 3;
+const INTERFACE_VERSION: u32 = 4;
 
 pyo3::create_exception!(
     _framecore,
@@ -422,7 +422,8 @@ impl FrameCore {
         self.run(|inner, _| inner.wanted = wanted)
     }
 
-    /// Replace the synchronisation hints. Consulted only while a stream is
+    /// Replace the synchronisation hints: opcodes that count as already
+    /// seen on every connection. Consulted only while a stream is
     /// unsynchronised, so this affects later synchronisation only.
     #[pyo3(signature = (opcodes))]
     fn set_sync_hints(&self, opcodes: Option<&Bound<'_, PyAny>>) -> PyResult<()> {

@@ -79,10 +79,22 @@ def test_ethernet_padding_is_not_stream_payload(tmp_path):
 
 
 def test_midstream_attach_skips_the_partial_first_message(tmp_path):
+    # The capture starts inside a message. Each later packet ends on a
+    # boundary, which proves the chain; the messages behind the cut one are
+    # then delivered too, because the proven part shows their headers again.
+    path = tmp_path / "capture.pcap"
+    write_capture(path, [b"\xff" * 7 + b"".join(MESSAGES), b"".join(MESSAGES), MESSAGES[0]], syn=False)
+    with replay_raw(path) as replay:
+        assert [r.message for r in replay] == MESSAGES + MESSAGES + MESSAGES[:1]
+
+
+def test_midstream_attach_with_nothing_after_it_delivers_nothing(tmp_path):
+    # One segment end is all the evidence there is: not enough for a chain
+    # that did not begin at the first byte.
     path = tmp_path / "capture.pcap"
     write_capture(path, [b"\xff" * 7 + b"".join(MESSAGES)], syn=False)
     with replay_raw(path) as replay:
-        assert [r.message for r in replay] == MESSAGES
+        assert list(replay) == []
 
 
 def test_only_requested_server_ports(tmp_path):

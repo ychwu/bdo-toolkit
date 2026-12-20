@@ -341,10 +341,10 @@ def test_nested_inventory_cannot_anchor_eight_top_level_storage_towns(
     assert collector.decoder_health.storage_status == "compatible"
 
 
-@pytest.mark.parametrize("following", (b"", b"\x09\x00\x00\x77\x77abcd"))
-def test_message_after_an_unsynchronised_start_waits_for_the_next_frame(
+@pytest.mark.parametrize("proven", (False, True))
+def test_message_after_an_unsynchronised_start_waits_for_a_proven_boundary(
     tmp_path,
-    following: bytes,
+    proven: bool,
 ) -> None:
     """One framer decides the boundaries; a target signature alone is none."""
     collector = _EventCollector(
@@ -353,12 +353,29 @@ def test_message_after_an_unsynchronised_start_waits_for_the_next_frame(
         opcode_profile=_write_storage_profile(tmp_path, include_inventory=True),
     )
     message = _inventory_snapshot_message()
+    filler = b"\x09\x00\x00\x77\x77abcd"
 
     # The capture starts inside a message, then one whole message arrives.
-    _feed(collector, message[30:] + message + following + message[:50])
+    # A frame after it is no proof by itself. Three segments that end on a
+    # boundary are, and the proven part shows the message's header again.
+    segments = [message[30:] + message + filler]
+    if proven:
+        segments += [filler + message, filler]
+    else:
+        segments[0] += message[:50]
+    sequence = 1000
+    for segment in segments:
+        collector.engine.process_tcp_segment(
+            source_ip="203.0.113.10", source_port=8889,
+            destination_ip="198.51.100.20", destination_port=51000,
+            sequence=sequence, payload=segment, timestamp=1000.0,
+        )
+        sequence += len(segment)
+    collector.engine.finish()
+    collector.finalize()
 
     events = [event.event_type for event in collector.drain_events()]
-    assert events == (["inventory_snapshot"] if following else [])
+    assert events == (["inventory_snapshot"] * 2 if proven else [])
     assert collector.duplicate_frames == 0
 
 
@@ -377,11 +394,23 @@ def test_real_inventory_boundary_still_anchors_eight_storage_towns(
         opcode_profile=_write_storage_profile(tmp_path, include_inventory=True),
     )
     storage_ids = tuple(STORAGE_LOCATIONS)[:8]
-    payload = prefix + _inventory_snapshot_message() + b"".join(
+    messages = [_inventory_snapshot_message()] + [
         _storage_message(storage_id=storage_id) for storage_id in storage_ids
-    )
-
-    _feed(collector, payload)
+    ]
+    # The junk of a midstream start is the end of a cut message, in its own
+    # segment. Each message after it is a segment too: a chain that begins
+    # at a segment edge and soon meets others is proven from its start.
+    segments = [prefix, *messages] if prefix else [b"".join(messages)]
+    sequence = 1000
+    for segment in segments:
+        collector.engine.process_tcp_segment(
+            source_ip="203.0.113.10", source_port=8889,
+            destination_ip="198.51.100.20", destination_port=51000,
+            sequence=sequence, payload=segment, timestamp=1000.0,
+        )
+        sequence += len(segment)
+    collector.engine.finish()
+    collector.finalize()
 
     events = list(collector.drain_events())
     inventory = [event for event in events if event.event_type == "inventory_snapshot"]

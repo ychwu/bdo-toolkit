@@ -130,48 +130,54 @@ def test_known_item_sources_reach_events_and_exact_filters():
         ).allows(event)
 
 
-def test_generic_frame_tap_uses_known_opcode_to_escape_bogus_large_length():
-    frames: list[BDOFrame] = []
-    scanner = FrameCollectorScanner(frames.append, known_opcodes=(0x1234,))
+def test_a_hinted_opcode_counts_as_already_seen_on_the_connection():
+    # Two bytes that read as a huge length, then one frame that ends the
+    # segment. The segment end is one point of evidence; a hinted opcode is
+    # a second, which is enough when the connection ends.
+    for hints, expected in (((0x1234,), [(0x1234, 102)]), ((), [])):
+        frames: list[BDOFrame] = []
+        scanner = FrameCollectorScanner(frames.append, known_opcodes=hints)
+        scanner.feed(b"\xff\xff" + _generic_frame(0x1234), _frame_context())
+        assert frames == []
+        scanner.finish()
+        assert [(frame.opcode, frame.stream_sequence) for frame in frames] == expected
 
-    scanner.feed(b"\xff\xff" + _generic_frame(0x1234), _frame_context())
 
-    assert [(frame.opcode, frame.stream_sequence) for frame in frames] == [
-        (0x1234, 102)
-    ]
-
-
-def test_opcode_free_generic_tap_requires_two_boundaries_after_junk_prefix():
+def test_a_start_inside_a_message_is_proven_by_three_segment_ends():
     frames: list[BDOFrame] = []
     scanner = FrameCollectorScanner(frames.append)
-    first = _generic_frame(0x1234)
-    second = _generic_frame(0x5678)
+    first, second, third = (_generic_frame(opcode) for opcode in (0x1234, 0x5678, 0x1234))
+    sequence = 100
 
-    scanner.feed(b"\xff\xff" + first, _frame_context())
-    assert frames == []
+    for payload in (b"\xff\xff" + first, second):
+        scanner.feed(payload, _frame_context(sequence=sequence))
+        sequence += len(payload)
+        assert frames == []
+    scanner.feed(third, _frame_context(sequence=sequence))
 
-    scanner.feed(second, _frame_context(sequence=102 + len(first)))
+    # The first message came before any evidence. It is delivered because
+    # the proven part shows its flag and opcode again.
     assert [(frame.opcode, frame.stream_sequence) for frame in frames] == [
         (0x1234, 102),
         (0x5678, 102 + len(first)),
+        (0x1234, 102 + len(first) + len(second)),
     ]
 
 
-def test_known_generic_tap_recovers_from_every_midframe_attachment_offset():
+def test_a_known_opcode_recovers_from_every_midframe_attachment_offset():
     partial_source = _generic_frame(0x7777, length=37)
     target = _generic_frame(0x1234, length=19)
 
     for offset in range(1, len(partial_source)):
         frames: list[BDOFrame] = []
         scanner = FrameCollectorScanner(frames.append, known_opcodes=(0x1234,))
-        scanner.feed(
-            partial_source[offset:] + target,
-            _frame_context(sequence=100 + offset),
-        )
+        sequence = 100 + offset
+        for payload in (partial_source[offset:] + target, target):
+            scanner.feed(payload, _frame_context(sequence=sequence))
+            sequence += len(payload)
 
-        matched = [frame for frame in frames if frame.opcode == 0x1234]
-        assert len(matched) == 1, f"failed to recover from byte offset {offset}"
-        assert matched[0].stream_sequence == 100 + len(partial_source)
+        assert [frame.opcode for frame in frames] == [0x1234, 0x1234], offset
+        assert frames[0].stream_sequence == 100 + len(partial_source)
 
 
 def _same_opcode_layout_frame(*, populate_first: bool, populate_second: bool) -> bytes:

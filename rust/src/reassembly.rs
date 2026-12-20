@@ -149,6 +149,9 @@ impl FlowState {
     /// Record a credible next-payload sequence without delivering bytes.
     fn anchor_sequence(&mut self, sequence: i64, limits: &Limits, env: &mut Env) {
         if self.next_sequence.is_none() {
+            // The byte after a SYN is the first of the connection, so it
+            // starts a message: the framer need not prove that boundary.
+            self.framer.start_at_boundary();
             if !self.unanchored.is_empty() {
                 self.commit_unanchored(Some(sequence & SEQUENCE_MASK), limits, env);
             } else {
@@ -471,7 +474,7 @@ impl FlowState {
 
     fn record_gap(&mut self, resume: i64, cause: &'static str, env: &mut Env) {
         let lost = resume - self.next_sequence.unwrap_or(resume);
-        self.framer.reset(env.counters);
+        self.framer.reset(self.generation, env);
         env.counters.inc(C::tcp_gap_resets);
         env.counters.inc(match cause {
             "timeout" => C::gap_timeout,
@@ -525,11 +528,24 @@ impl FlowState {
             self.resume_after_gap("drain", limits, env);
         }
         self.resume_after_fin_gap(env);
+        // No more bytes will come: let the framer decide on what it holds.
+        self.framer.finish(self.generation, env);
     }
 
     /// Give up the oldest hole because the core as a whole holds too much.
     /// Always releases at least one stored segment.
     fn shed_for_total_cap(&mut self, limits: &Limits, env: &mut Env) {
+        if self.framer.held() > self.pending_bytes() {
+            // Most of it is unproven bytes: keep one maximum message of them.
+            let before = self.framer.held();
+            self.framer.shed_held(env);
+            if self.framer.held() < before {
+                return;
+            }
+        }
+        if self.pending_bytes() == 0 {
+            return;
+        }
         if !self.unanchored.is_empty() {
             // No stream position exists yet, so there is no gap to report:
             // start at the earliest byte seen, as capacity pressure on one
@@ -683,7 +699,7 @@ impl FlowManager {
         }
 
         // Only the flow just touched can have grown.
-        let holding = state.pending_bytes() > 0;
+        let holding = state.pending_bytes() > 0 || state.framer.held() > 0;
 
         if !segment.rst && state.fin_sequence.is_some() && state.fin_is_reassembled() {
             self.close(index, "fin", env);
@@ -717,18 +733,25 @@ impl FlowManager {
             let mut total = 0usize;
             let mut largest = 0usize;
             let mut holder = 0usize;
+            let mut pending_total = 0usize;
+            let mut pending_largest = 0usize;
             for (index, (_, state)) in self.flows.iter().enumerate() {
-                let bytes = state.pending_bytes();
+                // Out-of-order segments, and bytes the framer holds unproven.
+                let pending = state.pending_bytes();
+                let bytes = pending + state.framer.held();
                 total += bytes;
+                pending_total += pending;
+                pending_largest = pending_largest.max(pending);
                 // Ties go to the least recently active flow.
                 if bytes > largest {
                     largest = bytes;
                     holder = index;
                 }
             }
-            env.counters.raise(C::peak_pending_bytes, total as u64);
             env.counters
-                .raise(C::peak_flow_pending_bytes, largest as u64);
+                .raise(C::peak_pending_bytes, pending_total as u64);
+            env.counters
+                .raise(C::peak_flow_pending_bytes, pending_largest as u64);
             let over = self
                 .limits
                 .max_total_pending_bytes
@@ -739,6 +762,10 @@ impl FlowManager {
             let limits = &self.limits;
             let state = &mut self.flows[holder].1;
             state.shed_for_total_cap(limits, env);
+            if state.pending_bytes() + state.framer.held() >= largest {
+                // Nothing more can be given up.
+                return;
+            }
             if state.fin_is_reassembled() {
                 self.close(holder, "fin", env);
             }

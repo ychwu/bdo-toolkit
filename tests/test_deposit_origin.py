@@ -1485,14 +1485,21 @@ def test_worker_chain_resynchronizes_generic_tap_after_midframe_start():
     delta_message[72:80] = b"\x22" * 8
 
     # 0x1000 is a plausible but incomplete leading length.  The framer
-    # must skip it once the messages behind it prove the real boundary.
-    payload = b"\x00\x10" + bytes(delta_message) + first.message + second.message
-    hub.feed(RAW_IP_LINK_TYPE, 1000.0, segment_packet(
-        source_ip=FLOW.source_ip, source_port=FLOW.source_port,
-        destination_ip=FLOW.destination_ip, destination_port=FLOW.destination_port,
-        sequence=998, payload=payload, syn=False, rst=False, fin=False,
-    ))
+    # must skip it once the stream behind it proves the real boundary: two
+    # more segments that end on a boundary and show the same headers.
+    chain = bytes(delta_message) + first.message + second.message
+    sequence = 998
+    for payload in (b"\x00\x10" + chain, chain, chain):
+        hub.feed(RAW_IP_LINK_TYPE, 1000.0, segment_packet(
+            source_ip=FLOW.source_ip, source_port=FLOW.source_port,
+            destination_ip=FLOW.destination_ip, destination_port=FLOW.destination_port,
+            sequence=sequence, payload=payload, syn=False, rst=False, fin=False,
+        ))
+        sequence += len(payload)
     hub.finish()
+    assert [frame.stream_sequence for frame in tapped_frames[:3]] == [1000, 1080, 1138]
+    assert len(tapped_frames) == 9
+    del tapped_frames[3:]
     tracker.begin_frames(tapped_frames)
     for frame in tapped_frames:
         tracker.observe_frame(frame)
@@ -2828,18 +2835,19 @@ def test_two_chunks_released_by_one_packet_are_searched_as_one():
     assert [(event.item_id, event.source) for event in events] == [(4607, "Worker Production")]
 
 
-def test_a_cut_first_message_can_be_misframed_by_a_chain_inside_it():
-    # Known weakness of the one framer, kept as the case for the open work on
-    # synchronising at a stream start: before the first proven boundary it
-    # takes two consecutive frame-shaped spans as messages, even after a
-    # SYN. These instance bytes form such a chain inside the first segment.
-    # Through v1.2.3 the item scanner synchronised on the profile opcode.
+def test_a_cut_first_message_is_not_misframed_by_a_chain_inside_it():
+    # These instance bytes form a chain of frame-shaped spans inside the
+    # first segment. The byte after a SYN is a proven boundary, so the
+    # framer reads the first length field and never looks inside the
+    # message, however the stream is cut.
     records = tuple((7100 + row, row + 1) for row in range(5))
+    expected = [item_id for item_id, _quantity in records]
     stream = _july17_unknown_operation_storage(records) + _filler() * 45
     whole, _ = _collect_timed(JULY17_OPCODE_PROFILE, [(0, stream, 1000.0)])
-    assert [event.item_id for event in whole] == [item_id for item_id, _quantity in records]
-    cut, _ = _collect_timed(JULY17_OPCODE_PROFILE, _cut(stream, 536))
-    assert cut == []
+    assert [event.item_id for event in whole] == expected
+    for size in (1460, 536, 97):
+        cut, _ = _collect_timed(JULY17_OPCODE_PROFILE, _cut(stream, size))
+        assert [event.item_id for event in cut] == expected, size
 
 
 def test_a_missing_message_inside_the_lookahead_reads_as_not_yet_arrived():

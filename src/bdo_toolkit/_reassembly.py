@@ -27,7 +27,12 @@ _INITIAL_ANCHOR_PROBE_BYTES = (MAX_TARGET_MESSAGE_LENGTH * 2) + 5
 
 
 class StreamScanner(Protocol):
-    """Anything that can consume reassembled stream bytes."""
+    """Anything that can consume reassembled stream bytes.
+
+    A scanner may also define ``start_at_boundary()``, called when a SYN
+    shows that the next byte fed is the first of the connection, and
+    ``finish()``, called when no more bytes will come.
+    """
 
     def feed(self, data: bytes, context: PacketContext) -> None: ...
 
@@ -68,6 +73,11 @@ class TCPFlowState:
         the stream's accidental starting point.
         """
         if self.next_sequence is None:
+            # The byte after a SYN is the first of the connection, so it
+            # starts a message: the scanner need not prove that boundary.
+            start_at_boundary = getattr(self.scanner, "start_at_boundary", None)
+            if start_at_boundary is not None:
+                start_at_boundary()
             if self.unanchored:
                 self._commit_unanchored(sequence & 0xFFFFFFFF)
             else:
@@ -392,6 +402,10 @@ class TCPFlowState:
         # EOF alone cannot prove missing bytes. An observed FIN ahead of the
         # drained stream can, even when shutdown precedes the live gap timer.
         self._resume_after_fin_gap()
+        # No more bytes will come: let the scanner decide on what it holds.
+        finish = getattr(self.scanner, "finish", None)
+        if finish is not None:
+            finish()
 
 
 class FlowManager:

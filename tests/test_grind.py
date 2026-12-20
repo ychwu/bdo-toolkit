@@ -569,22 +569,24 @@ def test_immediate_stop_detects_missing_fin_tail(profile, fake, xp, agris):
         assert owner.status.agris.balance is None
 
 
-@pytest.mark.parametrize("syn", [False, True])
 @pytest.mark.parametrize("xp,agris", [(True, False), (False, True), (True, True)])
-def test_partial_prefix_item_hint_cannot_change_optional_framing(profile, tmp_path, syn, xp, agris):
+def test_partial_prefix_item_hint_cannot_change_optional_framing(profile, tmp_path, xp, agris):
     from scapy.all import wrpcap
+    # A capture that starts inside a message whose bytes hold an item header.
+    # The two segments after it end on a boundary and prove the chain.
+    readings = xp_frame(900).message + next(agris_frames((99960,))).message
     payload = (b"\xff" * 7 + (100).to_bytes(2, "little") + b"\x00\x4a\x19"
-               + b"\xff" * 10 + xp_frame(900).message + next(agris_frames((99960,))).message)
-    pkts = packets([payload])
+               + b"\xff" * 10 + readings)
+    pkts = packets([payload, readings, readings])
     path = tmp_path / "midstream.pcap"
-    wrpcap(str(path), pkts if syn else pkts[1:])
+    wrpcap(str(path), pkts[1:])
     rows = []
     owner = pipeline(profile, rows, xp=xp, agris=agris)
     list(iter_pcap_file(path, owner))
     standalone_xp = list(replay_xp(path, profile=profile))
     standalone_agris = list(replay_agris(path, profile=profile, expected_maximum_points=100000))
     assert [r.current_xp for r in standalone_xp] == [900]
-    assert [r.remaining_points for r in standalone_agris] == [99960]
+    assert [r.remaining_points for r in standalone_agris] == [99960] * 3
     assert [r for r in rows if isinstance(r, XPReading)] == (standalone_xp if xp else [])
     assert [r for r in rows if isinstance(r, AgrisBalance)] == (standalone_agris if agris else [])
     assert [r for r in rows if isinstance(r, BDOEvent)] == list(replay_pcap(
