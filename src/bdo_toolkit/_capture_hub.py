@@ -94,6 +94,8 @@ class CaptureHub(HubSession[None, None]):
         # otherwise only the decode thread.
         self._commands_lock = RLock()
         self._decoding = self._ended = False
+        # Called on the decode thread once the modules have been told the end.
+        self.on_end: list[Callable[[BaseException | None], None]] = []
         super().__init__(label="Hub", snapshot=lambda: None,
                          hub=FrameHub(options.ports, live=True, isolate=True, idle_seconds=idle_seconds),
                          live_options=options, capture_seconds=capture_seconds, save_pcap=save_pcap)
@@ -111,6 +113,16 @@ class CaptureHub(HubSession[None, None]):
     def detach(self, module: HubModule) -> None:
         """Stop feeding ``module`` and end its reader after what it holds."""
         self._between(lambda: self._hub.remove(module))
+
+    def between_packets(self, action: Callable[[], None]) -> None:
+        """Run ``action`` on the decode thread between two packets (or here,
+        while nothing decodes); returns when it has run and raises what it raised."""
+        self._between(action)
+
+    @property
+    def frames(self) -> FrameHub:
+        """The frame hub; only for use inside ``between_packets``."""
+        return self._hub
 
     def _attach(self, module: HubModule) -> None:
         if self._ended:
@@ -145,6 +157,8 @@ class CaptureHub(HubSession[None, None]):
                 self._between_packets()
                 self._hub.close(self.error)
                 self._decoding, self._ended = False, True
+                for told in self.on_end:
+                    told(self.error)
 
     def _tell_losses(self, losses: int) -> None:
         if losses > self._losses_told:

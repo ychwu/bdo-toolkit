@@ -1,0 +1,432 @@
+"""The public shared capture: features, handles, one reader for several, replay."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import threading
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from bdo_toolkit import BDOEvent, EventFilter, LiveCaptureOptions, ProfileError, hub
+from bdo_toolkit._hub import FrameHub
+from bdo_toolkit._item_module import SharedItemModule
+from bdo_toolkit.agris._module import AgrisModule
+from bdo_toolkit.raw import RawMessage
+from bdo_toolkit.raw._module import RawModule
+from bdo_toolkit.xp._module import XPModule
+
+from _support.framing import framing_profile
+from test_agris_profiles import LAYOUT as AGRIS
+from test_frame_core import frame as raw_frame
+from test_hub import (  # noqa: F401  (core: every test runs on both cores)
+    FIN, GAME, SYN, HubCapture, Wire, agris, captures, core, drain, feed, make_hub, until, xp,
+)
+from test_item_module import character_load, kinds, receipt, storage
+from test_xp import LAYOUT as XP
+
+PORTS = (8884, 8885, 8889)
+
+
+@pytest.fixture
+def profile() -> Any:
+    return replace(framing_profile(), xp=XP, agris=AGRIS)
+
+
+def read(handle: hub.FeatureHandle[Any], count: int) -> list[Any]:
+    items = [handle.poll(5) for _ in range(count)]
+    assert None not in items
+    return items
+
+
+def rest(handle: hub.FeatureHandle[Any]) -> list[Any]:
+    items = []
+    while (item := handle.poll(0)) is not None:
+        items.append(item)
+    return items
+
+
+def session(wire: Wire) -> list[Any]:
+    balances = agris(99960, 99920)
+    return [wire.flag(SYN), wire.send(character_load()), wire.send(xp(100)), wire.send(balances[0]),
+            wire.send(receipt(7003)), wire.send(storage()), wire.send(xp(140)),
+            wire.send(balances[1]), wire.send(receipt(7004))]
+
+
+# Features and handles ---------------------------------------------------------
+
+
+def test_four_features_read_one_capture(captures: list[HubCapture], profile: Any, core: str) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    raw, xp_handle = shared.raw(), shared.xp()
+    assert shared.state == "stopped" and not shared.running
+    wire = Wire()
+    sent = session(wire)
+    with shared:
+        assert shared.state == "capturing"
+        # Attached while it runs: these start with the next packet.
+        balance = shared.agris(expected_maximum_points=100_000)
+        items = shared.items()
+        for packet in sent:
+            captures[0].callback(packet)
+        until(lambda: shared.health.packets_processed == len(sent))
+        assert sorted(kinds(read(items, 4))) == ["inventory_snapshot", "item_received", "item_received",
+                                                 "storage_record"]
+        assert items.status.state == "tracking" and items.status.detail.state_reliable
+        assert isinstance(items.status.detail, hub.ItemModuleDetail)
+        assert {handle.feature for handle in shared.handles} == {"raw", "xp", "agris", "items"}
+    assert [row.net_xp for row in rest(xp_handle)] == [0, 40]
+    assert [row.remaining_points for row in rest(balance)] == [99960, 99920]
+    assert all(isinstance(row, RawMessage) for row in rest(raw))
+    assert raw.closed and xp_handle.closed and shared.state == "stopped"
+    health = shared.health
+    assert isinstance(health, hub.HubHealth) and health.capture_is_clean and health.core == core
+    assert shared.error is None and shared.stop_reason == "requested"
+
+
+def test_a_handle_iterates_until_the_hub_stops(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    items = shared.items(event_filter=EventFilter(event_types={"item_received"}))
+    wire = Wire()
+    seen: list[Any] = []
+    reader = threading.Thread(target=lambda: seen.extend(items))
+    with shared:
+        reader.start()
+        for packet in session(wire):
+            captures[0].callback(packet)
+        until(lambda: len(seen) == 2)
+    reader.join(5)
+    assert not reader.is_alive()
+    assert [event.item_id for event in seen] == [7003, 7004]
+
+
+def test_the_same_feature_twice_gives_two_independent_handles(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    first, second = shared.xp(), shared.xp()
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        captures[0].callback(wire.send(xp(100)))
+        assert read(first, 1)[0].current_xp == read(second, 1)[0].current_xp
+        first.close()
+        captures[0].callback(wire.send(xp(130)))
+        assert read(second, 1)[0].net_xp == 30
+        assert first.poll(0) is None and first.closed
+        assert shared.running and shared.handles == (second,)
+
+
+def test_raw_with_opcodes_delivers_only_those(captures: list[HubCapture]) -> None:
+    shared = hub.CaptureHub()
+    chosen, everything = shared.raw(opcodes=[0x1111, 0x2222]), shared.raw()
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        for opcode in (0x1111, 0x7777, 0x2222, 0x7778, 0x1111):
+            captures[0].callback(wire.send(raw_frame(opcode, 20)))
+        assert [message.opcode for message in read(chosen, 3)] == [0x1111, 0x2222, 0x1111]
+        assert len(read(everything, 5)) == 5
+        assert chosen.poll(0) is None
+    for bad in ([], [70000], [True], "1111"):
+        with pytest.raises((ValueError, TypeError)):
+            shared.raw(opcodes=bad)  # type: ignore[arg-type]
+
+
+def test_a_feature_the_profile_cannot_serve_raises_at_the_call(profile: Any) -> None:
+    without = hub.CaptureHub()
+    with pytest.raises(ProfileError, match="needs an opcode profile"):
+        without.xp()
+    with pytest.raises(ProfileError):
+        without.items()
+    # Agris needs no profile: it discovers.
+    assert without.agris(expected_maximum_points=100_000).status.state == "waiting"
+    bare = hub.CaptureHub(profile=replace(profile, xp=None, specs={}))
+    with pytest.raises(ProfileError, match="no XP layout"):
+        bare.xp()
+    with pytest.raises(ProfileError, match="no item layout"):
+        bare.items()
+    assert bare.handles == ()
+    with pytest.raises(ProfileError):
+        hub.CaptureHub(profile=replace(profile, active=False))
+    with pytest.raises(FileNotFoundError):
+        hub.CaptureHub(profile="no-such-profile.local")
+
+
+def test_the_features_take_what_their_sessions_take(captures: list[HubCapture], profile: Any) -> None:
+    diagnostics: list[Any] = []
+    observations: list[Any] = []
+    shared = hub.CaptureHub(profile=profile, live_options=LiveCaptureOptions(packet_queue_size=64),
+                            capture_seconds=30.0)
+    items = shared.items(event_filter=EventFilter(event_types={"item_received"}),
+                         origin_observer=observations.append, on_diagnostic=diagnostics.append,
+                         queue_size=8)
+    assert items.status.state == "waiting"
+    with pytest.raises(ValueError, match="queue_size"):
+        shared.xp(queue_size=0)
+    with pytest.raises(TypeError):
+        shared.xp(shared=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="timeout"):
+        items.poll(-1)
+
+
+# Isolation ----------------------------------------------------------------------
+
+
+def test_one_feature_failing_leaves_the_others_running(captures: list[HubCapture], profile: Any) -> None:
+    def broken(frame: Any) -> None:
+        raise ZeroDivisionError("a bug in one feature")
+
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    failing = shared.items()
+    failing._module.on_frame = broken  # type: ignore[union-attr,method-assign]
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        captures[0].callback(wire.send(xp(100)))
+        captures[0].callback(wire.send(receipt()))
+        captures[0].callback(wire.send(xp(130)))
+        assert [row.net_xp for row in read(xp_handle, 2)] == [0, 30]
+        with pytest.raises(ZeroDivisionError):
+            failing.poll(5)
+        assert failing.status.state == "failed" and "ZeroDivisionError" in (failing.status.reason or "")
+        assert failing.closed and shared.running
+
+
+def test_closing_a_handle_leaves_the_others_running(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    raw, xp_handle = shared.raw(), shared.xp()
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        captures[0].callback(wire.send(xp(100)))
+        read(raw, 1)
+        raw.close()
+        raw.close()
+        captures[0].callback(wire.send(xp(120)))
+        assert [row.net_xp for row in read(xp_handle, 2)] == [0, 20]
+        assert raw.poll(0) is None and raw.closed
+        until(lambda: shared.health.packets_processed == 3)
+    late = shared.handles
+    assert late == (xp_handle,)
+    with pytest.raises(RuntimeError, match="has stopped"):
+        shared.raw()
+
+
+def test_a_backend_failure_reaches_every_handle(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    raw, mixed = shared.raw(), shared.xp(shared=True)
+    shared.start()
+    captures[0].running = False
+    with pytest.raises(Exception, match="stopped unexpectedly"):
+        raw.poll(5)
+    with pytest.raises(Exception, match="stopped unexpectedly"):
+        shared.poll(5)
+    assert shared.error is not None and shared.state == "stopped"
+    with pytest.raises(Exception, match="stopped unexpectedly"):
+        shared.stop()
+    assert mixed.closed
+
+
+# One reader for several features --------------------------------------------------
+
+
+def test_one_thread_reads_shared_features_in_stream_order(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle, items = shared.xp(shared=True), shared.items(shared=True)
+    balance = shared.agris(expected_maximum_points=100_000, shared=True)
+    own = shared.raw()
+    wire = Wire()
+    sent = session(wire)
+    with shared:
+        with pytest.raises(RuntimeError, match="read it with the hub"):
+            items.poll(0)
+        assert shared.poll(0) is None
+        for packet in sent:
+            captures[0].callback(packet)
+        until(lambda: shared.health.packets_processed == len(sent))
+        got = [shared.poll(5) for _ in range(8)]
+        assert shared.poll(0.01) is None
+    order = [(handle.feature, item.event_type if isinstance(item, BDOEvent) else type(item).__name__)
+             for handle, item in got]  # type: ignore[misc]
+    # The order in which the features delivered. The storage record comes
+    # where the item feature released it, after its origin was decided.
+    assert order[:4] == [
+        ("items", "inventory_snapshot"), ("xp", "XPReading"), ("agris", "AgrisBalance"),
+        ("items", "item_received"),
+    ]
+    assert [row for row in order if row[0] != "items"] == [
+        ("xp", "XPReading"), ("agris", "AgrisBalance"), ("xp", "XPReading"), ("agris", "AgrisBalance")]
+    assert [name for feature, name in order if feature == "items"][1:] == [
+        "item_received", "storage_record", "item_received"] or [
+        name for feature, name in order if feature == "items"][1:] == [
+        "item_received", "item_received", "storage_record"]
+    assert {id(handle) for handle, _ in got} == {id(xp_handle), id(items), id(balance)}  # type: ignore[misc]
+    # The feature read through its own handle is not in the hub's stream.
+    assert len(rest(own)) == 8
+    assert list(shared) == []
+
+
+def test_a_flood_on_one_shared_feature_does_not_crowd_out_another(
+    captures: list[HubCapture], profile: Any,
+) -> None:
+    shared = hub.CaptureHub(profile=profile, live_options=LiveCaptureOptions(packet_queue_size=10_000))
+    raw, items = shared.raw(queue_size=4, shared=True), shared.items(shared=True)
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        for _ in range(200):
+            captures[0].callback(wire.send(raw_frame(0x7777, 20)))
+        captures[0].callback(wire.send(receipt(7003)))
+        for _ in range(200):
+            captures[0].callback(wire.send(raw_frame(0x7777, 20)))
+        captures[0].callback(wire.send(receipt(7004)))
+        until(lambda: shared.health.packets_processed == 403)
+        got = []
+        while (entry := shared.poll(0.2)) is not None:
+            got.append(entry)
+        # Raw is read on: its own bound was hit, only it was interrupted.
+        captures[0].callback(wire.send(raw_frame(0x7777, 20)))
+        resumed = [shared.poll(5), shared.poll(5)]
+    events = [item for handle, item in got if handle is items]
+    assert [event.item_id for event in events] == [7003, 7004]
+    raws = [item for handle, item in got if handle is raw]
+    assert sum(isinstance(item, RawMessage) for item in raws) == 4
+    interrupted = [item for item in raws if isinstance(item, hub.ModuleInterrupted)]
+    assert len(interrupted) == 1 and interrupted[0].cause == "reader_overflow"
+    assert isinstance(resumed[0][1], hub.ModuleResumed) and resumed[0][1].withheld > 300  # type: ignore[index]
+    assert isinstance(resumed[1][1], RawMessage)  # type: ignore[index]
+
+
+def test_the_hub_iterates_shared_features_from_another_thread(captures: list[HubCapture], profile: Any) -> None:
+    shared = hub.CaptureHub(profile=profile)
+    shared.xp(shared=True)
+    shared.items(shared=True)
+    seen: list[Any] = []
+    reader = threading.Thread(target=lambda: seen.extend(shared))
+    wire = Wire()
+    with shared:
+        reader.start()
+        for packet in session(wire):
+            captures[0].callback(packet)
+        until(lambda: len(seen) == 6)
+    reader.join(5)
+    assert not reader.is_alive()
+    assert sorted(handle.feature for handle, _ in seen) == ["items"] * 4 + ["xp"] * 2
+    assert [item.net_xp for handle, item in seen if handle.feature == "xp"] == [0, 40]
+
+
+# Replay -------------------------------------------------------------------------
+
+
+def test_replay_gives_each_feature_what_its_module_gets_alone(
+    captures: list[HubCapture], tmp_path: Any, profile: Any,
+) -> None:
+    saved = tmp_path / "shared.pcap"
+    recorder = hub.CaptureHub(save_pcap=saved)
+    wire = Wire()
+    wire.at = 1_000_000.0
+    sent = session(wire)
+    wire.lose()
+    sent += [wire.send(xp(300)), wire.send(receipt(7005))]
+    wire.wait(2.0)
+    sent += [wire.send(raw_frame(0x7777, 20)), wire.send(receipt(7006)), wire.flag(FIN)]
+    wire.positions[GAME] = 90_000
+    sent += [wire.flag(SYN), wire.send(character_load()), wire.send(xp(5)), wire.send(receipt(7007))]
+    with recorder:
+        for packet in sent:
+            captures[0].callback(packet)
+        until(lambda: recorder.health.packets_processed == len(sent))
+
+    features = {"raw": {}, "xp": {}, "agris": {"expected_maximum_points": 100_000}, "items": {}}
+    together = list(hub.replay(saved, profile=profile, features=features, ports=PORTS))  # type: ignore[arg-type]
+
+    makers = {
+        "raw": lambda: RawModule(),
+        "xp": lambda: XPModule(profile.xp),
+        "agris": lambda: AgrisModule(expected_maximum_points=100_000, layout=profile.agris),
+        "items": lambda: SharedItemModule(profile),
+    }
+    from bdo_toolkit._frame_sources import iter_capture_file
+    for name, make in makers.items():
+        frames, module = FrameHub(PORTS, isolate=True), make()
+        frames.attach(module)
+        for _ in iter_capture_file(saved, frames):
+            frames.tick()
+        alone = [repr(item) for item in drain(module)]
+        assert [repr(item) for feature, item in together if feature == name] == alone, name
+        assert alone
+        only = list(hub.replay(saved, profile=profile, features={name: features[name]}, ports=PORTS))  # type: ignore[dict-item]
+        assert [repr(item) for _, item in only] == alone
+    assert any(isinstance(item, hub.ModuleInterrupted) for _, item in together)
+    assert any(isinstance(item, hub.ModuleResumed) for _, item in together)
+    # In stream order across features: the first XP reading comes after the
+    # character load and before the first receipt.
+    named = [(feature, getattr(item, "event_type", type(item).__name__)) for feature, item in together
+             if feature != "raw"]
+    assert named[:4] == [("items", "inventory_snapshot"), ("xp", "XPReading"), ("agris", "AgrisBalance"),
+                         ("items", "item_received")]
+
+
+def test_replay_checks_its_arguments(tmp_path: Any, profile: Any) -> None:
+    with pytest.raises(ValueError, match="unknown feature"):
+        hub.replay(tmp_path / "x.pcap", features=["loot"])  # type: ignore[list-item]
+    with pytest.raises(TypeError, match="expected_maximum_points"):
+        hub.replay(tmp_path / "x.pcap", profile=profile)
+    with pytest.raises(TypeError, match="no argument 'colour'"):
+        hub.replay(tmp_path / "x.pcap", features={"raw": {"colour": 1}})
+    with pytest.raises(ProfileError):
+        hub.replay(tmp_path / "x.pcap", features=["xp"])
+    with pytest.raises(FileNotFoundError):
+        list(hub.replay(tmp_path / "x.pcap", features=["raw"]))
+
+
+def test_a_failing_feature_ends_alone_in_replay(captures: list[HubCapture], tmp_path: Any, profile: Any) -> None:
+    saved = tmp_path / "shared.pcap"
+    recorder = hub.CaptureHub(save_pcap=saved)
+    wire = Wire()
+    sent = session(wire)
+    with recorder:
+        for packet in sent:
+            captures[0].callback(packet)
+        until(lambda: recorder.health.packets_processed == len(sent))
+
+    def broken(observation: Any) -> None:
+        raise ZeroDivisionError("a bug in the caller's callback")
+
+    replayed = hub.replay(saved, profile=profile, ports=PORTS,
+                          features={"xp": {}, "items": {"on_diagnostic": broken, "origin_observer": broken,
+                                                        "event_filter": EventFilter(item_ids={1})}})
+    got = []
+    try:
+        for entry in replayed:
+            got.append(entry)
+    except ZeroDivisionError:
+        failed = True
+    else:
+        failed = False
+    assert [item.net_xp for feature, item in got if feature == "xp"] == [0, 40]
+    assert failed or all(feature == "xp" for feature, _ in got)
+
+
+# Imports ------------------------------------------------------------------------
+
+
+def test_importing_the_hub_loads_no_capture_backend_and_no_solare() -> None:
+    code = ("import sys, bdo_toolkit.hub as hub\n"
+            "loaded = [name for name in sys.modules if name == 'scapy' or name.startswith('scapy.')"
+            " or 'solare' in name]\n"
+            "assert not loaded, loaded\n"
+            "import bdo_toolkit\n"
+            "assert bdo_toolkit.hub is hub and bdo_toolkit.solare.replay_solare\n"
+            "from bdo_toolkit import solare\n"
+            "assert 'bdo_toolkit.solare' in sys.modules\n")
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
+
+
+def test_the_public_names_are_exported() -> None:
+    assert set(hub.__all__) >= {"CaptureHub", "FeatureHandle", "HubHealth", "ItemModuleDetail",
+                                "ModuleInterrupted", "ModuleResumed", "ModuleStatus", "replay"}
+    for name in hub.__all__:
+        assert getattr(hub, name) is not None

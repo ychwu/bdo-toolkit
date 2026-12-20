@@ -37,7 +37,8 @@ CALLER_WAIT_SECONDS = 0.25
 type Connection = tuple[FlowKey, int]
 type ModuleState = Literal["waiting", "tracking", "interrupted", "failed"]
 type BreakCause = Literal[
-    "tcp_gap", "flow_evicted", "connection_closed", "packet_loss", "reader_overflow", "rejected"
+    "tcp_gap", "flow_evicted", "connection_closed", "packet_loss", "reader_overflow", "rejected",
+    "profile_changed", "capture_restarted",
 ]
 
 
@@ -438,10 +439,13 @@ class ModuleReader[R]:
     do not count against the bound; without readings there are at most two.
     """
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, announce: Callable[[], None] | None = None) -> None:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("queue_size must be a positive integer")
         self._limit = limit
+        # Called once for every item taken in, after it is queued: an owner
+        # that reads several readers in arrival order keeps that order here.
+        self._announce = announce
         self._items: deque[R | ModuleInterrupted | ModuleResumed] = deque()
         self._readings = 0  # How many of the items are readings.
         self._changed = Condition()
@@ -458,12 +462,16 @@ class ModuleReader[R]:
             self._readings += 1
             self._items.append(item)
             self._changed.notify()
-            return True
+        if self._announce is not None:
+            self._announce()
+        return True
 
     def notice(self, item: ModuleInterrupted | ModuleResumed) -> None:
         with self._changed:
             self._items.append(item)
             self._changed.notify()
+        if self._announce is not None:
+            self._announce()
 
     def ready(self) -> bool:
         """False while the consumer still has to catch up after a refusal."""
@@ -528,6 +536,7 @@ class SharedModule[R](HubModule):
         self._connection: Connection | None = None
         self._withheld = 0
         self._overflowed = False
+        self._handed_over = False
         self._status = ModuleStatus("waiting")
 
     # For subclasses -------------------------------------------------------
@@ -594,7 +603,22 @@ class SharedModule[R](HubModule):
         self.reader.close(error)
 
     def ended(self, error: BaseException | None) -> None:
-        self.reader.close(error)
+        if not self._handed_over:
+            self.reader.close(error)
+
+    def hand_over(self) -> None:
+        """Another module takes this one's reader: detaching will not end it."""
+        self._handed_over = True
+
+    def adopt(self, reader: ModuleReader[R], cause: BreakCause, reason: str, previous: Any,
+              observed_at: float) -> None:
+        """Before attachment: continue ``reader`` from inside a reported break.
+
+        The first reading sends ``ModuleResumed`` for ``cause``.
+        """
+        self.reader = reader
+        self._state, self._reason, self._cause, self._previous = "interrupted", reason, cause, previous
+        self._status = ModuleStatus("interrupted", reason, None, previous)
 
     @property
     def status(self) -> ModuleStatus:

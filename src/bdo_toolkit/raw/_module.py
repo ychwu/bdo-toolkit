@@ -56,8 +56,13 @@ class RawModule(SharedModule[RawMessage]):
 
     counts_withheld = True
 
-    def __init__(self, *, queue_size: int = DEFAULT_RAW_EVENT_QUEUE_SIZE) -> None:
+    def __init__(self, *, queue_size: int = DEFAULT_RAW_EVENT_QUEUE_SIZE,
+                 opcodes: frozenset[int] | None = None) -> None:
         super().__init__("raw", queue_size)
+        self._opcodes = opcodes
+
+    def opcodes(self) -> frozenset[int] | None:
+        return self._opcodes
 
     def on_frame(self, frame: BDOFrame) -> None:
         if not self.reader.ready():

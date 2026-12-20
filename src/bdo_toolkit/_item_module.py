@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from ._hub import BreakCause, Connection, FrameHub, SharedModule
+from ._hub import BreakCause, Connection, FrameHub, ModuleReader, SharedModule
 from ._protocol import BDOFrame, FlowKey
 from .capture import _EventCollector
 from .diagnostics import DecoderDiagnostic, DecoderHealth
@@ -83,6 +83,12 @@ class SharedItemModule(SharedModule[BDOEvent]):
         self._collector._bind(hub, self)
         self._live = hub.live
         super().attached(hub, {})
+
+    def adopt(self, reader: ModuleReader[BDOEvent], cause: BreakCause, reason: str, previous: object,
+              observed_at: float) -> None:
+        super().adopt(reader, cause, reason, previous, observed_at)
+        # State added up before the break is not this module's to vouch for.
+        self._unreliable_since = observed_at
 
     def detail(self) -> ItemModuleDetail:
         return ItemModuleDetail(
