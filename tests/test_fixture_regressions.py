@@ -111,13 +111,13 @@ def test_fixture_matches_baseline(pcap: Path):
     ]
 
     if pcap == optional_fixture_path('inventory--partial-hydration--d4f566ce87'):
-        # Expected difference, decided on 2026-12-19 (capture hub plan, step 4
-        # part 3a, decision 3). The capture is one packet cut from the middle
-        # of a connection; its two character-load messages lie behind a false
-        # frame chain, and only a search of unframed bytes found them. The
-        # baseline is kept as the test case for synchronising after a
-        # midstream start: when the framer finds the pair, this fails and the
-        # special case goes.
+        # Expected difference since the item path moved to the shared framer.
+        # The capture is one packet cut from the middle of a connection. Its
+        # two character-load messages follow a cut message, and one packet
+        # holds no evidence of where a message begins: only a search for
+        # item signatures in unframed bytes found them. The baseline is kept
+        # as the test case: if the framer ever delivers the pair, this
+        # fails and the special case goes.
         assert [payload["event_type"] for payload in expected] == ["inventory_snapshot"] * 4
         assert actual == []
         return
