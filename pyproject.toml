@@ -30,6 +30,7 @@ classifiers = [
 dev = [
   "pytest",
   "pytest-cov",
+  "pytest-xdist",
   "mypy",
 ]
 
@@ -47,6 +48,8 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Tests run on every processor; pass "-n 0" to run them in one process.
+addopts = "-n auto"
 
 [tool.mypy]
 python_version = "3.14"
