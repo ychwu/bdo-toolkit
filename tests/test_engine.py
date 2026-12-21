@@ -331,7 +331,7 @@ def test_replay_pcap_round_trip_with_synthetic_capture(tmp_path):
 
     frame = _loot_preview_frame(item_id=7003, quantity=6)
     packet = (
-        Ether()
+        Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
         / IP(src="203.0.113.10", dst="198.51.100.20")
         / TCP(sport=8889, dport=51000, seq=1000, flags="PA")
         / frame

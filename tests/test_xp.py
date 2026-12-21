@@ -195,7 +195,7 @@ def write_capture(path, packets):
     seq = 1000
     output = []
     for f in packets:
-        p = Ether() / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
+        p = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
             sport=FLOW.source_port, dport=FLOW.destination_port, seq=seq, flags="PA") / Raw(f.message)
         p.time = f.context.timestamp
         output.append(p)

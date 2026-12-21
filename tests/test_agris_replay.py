@@ -17,12 +17,12 @@ def write_capture(path, *, count=7, cap=100000, tail=True):
             data[3:5] = (0x1746).to_bytes(2, 'little')
             data[12:16] = cap.to_bytes(4, 'little')
             data[33:37] = (cap - 40 * (index + 1)).to_bytes(4, 'little')
-            packet = Ether()/IP(src='192.0.2.1', dst='192.0.2.2')/TCP(sport=8889, dport=40000, seq=sequence, flags='PA')/bytes(data)
+            packet = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")/IP(src='192.0.2.1', dst='192.0.2.2')/TCP(sport=8889, dport=40000, seq=sequence, flags='PA')/bytes(data)
             packet.time = float(index)
             writer.write(packet)
             sequence += len(data)
         if tail:
-            packet = Ether()/IP(src='192.0.2.1', dst='192.0.2.2')/TCP(sport=8889, dport=40000, seq=sequence, flags='A')
+            packet = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")/IP(src='192.0.2.1', dst='192.0.2.2')/TCP(sport=8889, dport=40000, seq=sequence, flags='A')
             packet.time = float(count + 5)
             writer.write(packet)
 

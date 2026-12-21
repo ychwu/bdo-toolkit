@@ -24,7 +24,7 @@ def write_capture(path, chunks, *, syn=True, server=SERVER, start=ISN + 1, paddi
     from scapy.all import Ether, IP, TCP, Padding, Raw, wrpcap
 
     def packet(seq, flags, data=b""):
-        p = Ether() / IP(src=server[0], dst=CLIENT[0]) / TCP(sport=server[1], dport=CLIENT[1], seq=seq, flags=flags)
+        p = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=server[0], dst=CLIENT[0]) / TCP(sport=server[1], dport=CLIENT[1], seq=seq, flags=flags)
         if data:
             p = p / Raw(data)
         if padding:
@@ -126,7 +126,7 @@ def sniffed_packet(raw, index, at):
     from scapy.all import Ether, IP, TCP, Raw
 
     seq = ISN + 1 + sum(len(m) for m in MESSAGES[:index])
-    built = (Ether() / IP(src=SERVER[0], dst=CLIENT[0])
+    built = (Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=SERVER[0], dst=CLIENT[0])
              / TCP(sport=SERVER[1], dport=CLIENT[1], seq=seq, flags="PA") / Raw(raw))
     return CapturedPacket(1, at, bytes(built))
 
@@ -177,7 +177,7 @@ def write_tcp_capture(path, segments, *, pcapng=False):
     writer_type = PcapNgWriter if pcapng else PcapWriter
     with writer_type(str(path)) as writer:
         for index, (seq, flags, data) in enumerate(segments):
-            packet = (Ether() / IP(src=SERVER[0], dst=CLIENT[0])
+            packet = (Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=SERVER[0], dst=CLIENT[0])
                       / TCP(sport=SERVER[1], dport=CLIENT[1], seq=seq % (1 << 32), flags=flags))
             if data:
                 packet /= Raw(data)

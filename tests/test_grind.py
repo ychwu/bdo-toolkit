@@ -62,12 +62,12 @@ def packets(messages, *, fragmented=False):
     result = []
     now = time.time()
     # SYN anchors the exact origin before testing arbitrary fragmentation.
-    syn = Ether() / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
+    syn = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
         sport=FLOW.source_port, dport=FLOW.destination_port, seq=seq - 1, flags="S")
     syn.time = now
     result.append(syn)
     for index, message in enumerate(chunks):
-        p = Ether() / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
+        p = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
             sport=FLOW.source_port, dport=FLOW.destination_port, seq=seq, flags="PA") / Raw(message)
         p.time = now + index * .001
         result.append(p)
