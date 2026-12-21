@@ -38,7 +38,7 @@ type Connection = tuple[FlowKey, int]
 type ModuleState = Literal["waiting", "tracking", "interrupted", "failed"]
 type BreakCause = Literal[
     "tcp_gap", "flow_evicted", "connection_closed", "packet_loss", "reader_overflow", "rejected",
-    "profile_changed", "capture_restarted",
+    "profile_changed", "capture_restarted", "failed",
 ]
 
 
@@ -515,6 +515,8 @@ class ModuleReader[R]:
             if not self._closed:
                 self._closed, self._error = True, error
             self._changed.notify_all()
+        if self._announce is not None:
+            self._announce()
 
     @property
     def closed(self) -> bool:

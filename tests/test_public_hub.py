@@ -199,6 +199,39 @@ def test_one_feature_failing_leaves_the_others_running(captures: list[HubCapture
         assert failing.closed and shared.running
 
 
+def test_a_failed_shared_feature_is_delivered_once_through_the_hub(
+    captures: list[HubCapture], profile: Any,
+) -> None:
+    def broken(frame: Any) -> None:
+        raise ZeroDivisionError("a bug in one feature")
+
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle, failing = shared.xp(shared=True), shared.items(shared=True)
+    wire = Wire()
+    with shared:
+        captures[0].callback(wire.flag(SYN))
+        captures[0].callback(wire.send(receipt(7001)))
+        first = shared.poll(5)
+        assert first is not None and first[0] is failing and kinds([first[1]]) == ["item_received"]
+        failing._module.on_frame = broken  # type: ignore[union-attr,method-assign]
+        captures[0].callback(wire.send(xp(100)))
+        captures[0].callback(wire.send(receipt(7002)))
+        captures[0].callback(wire.send(xp(130)))
+        got = [shared.poll(5) for _ in range(3)]
+        assert all(entry is not None for entry in got)
+        told = [entry[1] for entry in got if entry[0] is failing]  # type: ignore[index]
+        assert len(told) == 1 and isinstance(told[0], hub.ModuleInterrupted)
+        assert told[0].cause == "failed" and told[0].module == "items"
+        assert "ZeroDivisionError: a bug in one feature" in told[0].reason
+        assert [entry[1].net_xp for entry in got if entry[0] is xp_handle] == [0, 30]  # type: ignore[index]
+        # Once, and the others go on.
+        captures[0].callback(wire.send(xp(150)))
+        after = shared.poll(5)
+        assert after is not None and after[0] is xp_handle and after[1].net_xp == 50
+        assert shared.poll(0.05) is None and failing.status.state == "failed" and shared.running
+    assert shared.poll(0) is None and shared.error is None
+
+
 def test_closing_a_handle_leaves_the_others_running(captures: list[HubCapture], profile: Any) -> None:
     shared = hub.CaptureHub(profile=profile)
     raw, xp_handle = shared.raw(), shared.xp()

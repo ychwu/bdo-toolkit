@@ -159,6 +159,8 @@ class FeatureHandle[R]:
         # The status while no module is attached: waiting for a profile
         # that serves the feature, or closed.
         self._parked: ModuleStatus | None = None
+        # A shared feature's failure has been delivered through the hub.
+        self._failure_told = False
         # The break a waiting feature is in: cause, reason, last status,
         # and the connection its readings came from.
         self._break: tuple[BreakCause, str, Any, Any] = ("profile_changed", "", None, None)
@@ -377,8 +379,10 @@ class CaptureHub:
         Returns ``(handle, item)`` in the order the items arrived, across
         features; ``None`` after ``timeout`` or when the hub has stopped and
         everything is read. One consumer. A feature that failed delivers
-        nothing more and says so in its handle's ``status``; an error that
-        ended the capture is raised here once everything before it is read.
+        one last ``ModuleInterrupted`` with the cause ``failed`` and the
+        error as its reason, then nothing more, and the others go on; an
+        error that ended the capture is raised here once everything before
+        it is read.
         """
         deadline = None if _checked_timeout(timeout) is None else time.monotonic() + cast(float, timeout)
         while True:
@@ -397,8 +401,14 @@ class CaptureHub:
             try:
                 item = reader.poll(0)
             except Exception:
-                # This feature ended with an error of its own; see its status.
-                continue
+                # The reader ended with an error. If it is the feature's own,
+                # say so once; the capture's error is raised at the end.
+                status = handle.status
+                if status.state != "failed" or handle._failure_told:
+                    continue
+                handle._failure_told = True
+                return handle, ModuleInterrupted(handle.feature, "failed", status.reason or "",
+                                                 self._hub.frames.observed_at, status.previous)
             if item is not None:
                 return handle, item
 
