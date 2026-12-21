@@ -1,17 +1,22 @@
 //! Passive packet-to-frame core for bdo-toolkit.
 //!
 //! Raw captured packets go in; whole game frames and flow notices come out
-//! as one ordered list. Nothing here opens an adapter, reads a file, sends a
-//! packet or calls back into Python.
+//! as one ordered list. The core itself opens nothing; `capture` adds the one
+//! thread that reads the capture driver, and nothing anywhere sends a packet.
 
+mod capture;
 mod counters;
+mod driver;
 mod framer;
+#[cfg(windows)]
+mod npcap;
 mod parse;
 mod reassembly;
 
 use std::net::Ipv4Addr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -23,7 +28,7 @@ use parse::{Parsed, PortSet};
 use reassembly::{FlowManager, Limits};
 
 /// Bumped whenever a record field, argument or meaning changes.
-const INTERFACE_VERSION: u32 = 6;
+const INTERFACE_VERSION: u32 = 7;
 
 pyo3::create_exception!(
     _framecore,
@@ -92,7 +97,44 @@ struct Rejected {
 #[pyclass(frozen, module = "bdo_toolkit._framecore")]
 struct End {}
 
-struct Inner {
+/// One call a capture thread made for Python to dispatch later: a packet, or
+/// the service its timestamp made due.
+pub(crate) struct Mark {
+    /// Index of its first record in `Inner::out`.
+    first: usize,
+    timestamp: f64,
+    service: bool,
+    /// The latest segment time and the frame count before this call.
+    clock: Option<f64>,
+    frames: u64,
+    /// The packet itself, when the core rejected it.
+    rejected: Option<(u32, Vec<u8>)>,
+}
+
+/// The core and what a capture thread shares with the thread that reads it.
+pub(crate) struct Shared {
+    pub(crate) inner: Mutex<Inner>,
+    /// Records wait, or the reader was woken.
+    pub(crate) ready: Condvar,
+    /// The reader took records, or released its hold.
+    pub(crate) space: Condvar,
+}
+
+pub(crate) struct Inner {
+    /// Calls of a capture thread whose records wait in `out`.
+    pub(crate) marks: Vec<Mark>,
+    /// Bytes of rejected packets kept in `marks`.
+    pub(crate) rejected_bytes: usize,
+    /// Packets a capture thread has fed.
+    pub(crate) fed: u64,
+    /// The capture thread's last read found the driver empty.
+    pub(crate) idle: bool,
+    /// A capture thread is reading the driver.
+    pub(crate) capturing: bool,
+    /// `take` returns at once, once.
+    pub(crate) woken: bool,
+    /// The reader holds the capture thread off the core.
+    pub(crate) held: bool,
     manager: FlowManager,
     ports: PortSet,
     wanted: OpcodeSet,
@@ -104,10 +146,95 @@ struct Inner {
     /// Latest timestamp of any TCP segment from a server port.
     latest_segment: Option<f64>,
     out: Output,
-    failed: bool,
+    pub(crate) failed: bool,
 }
 
 impl Inner {
+    /// One packet from a capture thread, as `feed` followed by the service
+    /// the live owner runs when the packet's own time makes it due.
+    pub(crate) fn capture_one(
+        &mut self,
+        link_type: u32,
+        timestamp: f64,
+        data: &[u8],
+        counters: &Counters,
+    ) {
+        let clock = self.latest_segment;
+        let frames = counters.get(C::frames);
+        let first = self.out.records.len();
+        self.feed_one(link_type, timestamp, data, counters);
+        if self.out.records.len() > first {
+            let rejected = match self.out.records.last() {
+                Some(Record::Rejected { .. }) => {
+                    self.rejected_bytes += data.len();
+                    Some((link_type, data.to_vec()))
+                }
+                _ => None,
+            };
+            self.marks.push(Mark {
+                first,
+                timestamp,
+                service: false,
+                clock,
+                frames,
+                rejected,
+            });
+        }
+        if self.service_clock
+            && self
+                .manager
+                .next_deadline()
+                .is_some_and(|due| due <= timestamp)
+        {
+            self.service_mark(timestamp, counters);
+        }
+        self.update_gauges(counters);
+        self.fed += 1;
+        self.idle = false;
+    }
+
+    fn service_mark(&mut self, now: f64, counters: &Counters) {
+        let first = self.out.records.len();
+        let clock = self.latest_segment;
+        let frames = counters.get(C::frames);
+        self.calls += 1;
+        let mut env = Env {
+            out: &mut self.out,
+            wanted: &self.wanted,
+            windows: &self.windows,
+            call: self.calls,
+            hints: &self.hints,
+            counters,
+        };
+        self.manager.service(now, &mut env);
+        if self.out.records.len() > first {
+            self.marks.push(Mark {
+                first,
+                timestamp: now,
+                service: true,
+                clock,
+                frames,
+                rejected: None,
+            });
+        }
+    }
+
+    /// Records and bytes waiting for the reader.
+    pub(crate) fn waiting(&self) -> (usize, usize) {
+        (
+            self.out.records.len(),
+            self.out.arena.len() + self.rejected_bytes,
+        )
+    }
+
+    fn take_batches(&mut self) -> (Output, Vec<Mark>) {
+        self.rejected_bytes = 0;
+        (
+            std::mem::take(&mut self.out),
+            std::mem::take(&mut self.marks),
+        )
+    }
+
     fn feed_one(&mut self, link_type: u32, timestamp: f64, data: &[u8], counters: &Counters) {
         counters.inc(C::packets);
         match parse::parse(link_type, data, &self.ports) {
@@ -169,132 +296,171 @@ fn opcode_list(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<u16>> {
 fn records_to_python<'py>(py: Python<'py>, out: Output) -> PyResult<Bound<'py, PyList>> {
     let list = PyList::empty(py);
     for record in out.records {
-        let object: Py<PyAny> = match record {
-            Record::Frame {
+        list.append(record_to_python(py, record, &out.arena)?)?;
+    }
+    Ok(list)
+}
+
+/// `[(timestamp, service, clock, frames, records, rejected), ...]`, one entry
+/// for each call of the capture thread, in order.
+fn batches_to_python<'py>(
+    py: Python<'py>,
+    out: Output,
+    marks: Vec<Mark>,
+) -> PyResult<Bound<'py, PyList>> {
+    let batches = PyList::empty(py);
+    let mut records = out.records.into_iter();
+    let mut taken = 0;
+    let mut marks = marks.into_iter().peekable();
+    while let Some(mark) = marks.next() {
+        let end = marks.peek().map_or(usize::MAX, |next| next.first);
+        let list = PyList::empty(py);
+        while taken < end {
+            let Some(record) = records.next() else { break };
+            list.append(record_to_python(py, record, &out.arena)?)?;
+            taken += 1;
+        }
+        let rejected = mark
+            .rejected
+            .map(|(link_type, data)| (link_type, PyBytes::new(py, &data).unbind()));
+        batches.append((
+            mark.timestamp,
+            mark.service,
+            mark.clock,
+            mark.frames,
+            list,
+            rejected,
+        ))?;
+    }
+    Ok(batches)
+}
+
+fn record_to_python(py: Python<'_>, record: Record, arena: &[u8]) -> PyResult<Py<PyAny>> {
+    let object: Py<PyAny> = match record {
+        Record::Frame {
+            generation,
+            index,
+            stream_sequence,
+            timestamp,
+            start,
+            length,
+            standalone,
+            behind,
+            flow_latest,
+            frames_seen,
+        } => {
+            let message = &arena[start..start + length];
+            Py::new(
+                py,
+                Frame {
+                    generation,
+                    index,
+                    stream_sequence,
+                    timestamp,
+                    flag: message[2],
+                    opcode: u16::from_le_bytes([message[3], message[4]]),
+                    length: length as u16,
+                    message: PyBytes::new(py, message).unbind(),
+                    standalone,
+                    behind,
+                    flow_latest,
+                    frames_seen,
+                },
+            )?
+            .into_any()
+        }
+        Record::FlowStart {
+            generation,
+            source_ip,
+            source_port,
+            destination_ip,
+            destination_port,
+            timestamp,
+            syn,
+        } => Py::new(
+            py,
+            FlowStart {
                 generation,
-                index,
-                stream_sequence,
-                timestamp,
-                start,
-                length,
-                standalone,
-                behind,
-                flow_latest,
-                frames_seen,
-            } => {
-                let message = &out.arena[start..start + length];
-                Py::new(
-                    py,
-                    Frame {
-                        generation,
-                        index,
-                        stream_sequence,
-                        timestamp,
-                        flag: message[2],
-                        opcode: u16::from_le_bytes([message[3], message[4]]),
-                        length: length as u16,
-                        message: PyBytes::new(py, message).unbind(),
-                        standalone,
-                        behind,
-                        flow_latest,
-                        frames_seen,
-                    },
-                )?
-                .into_any()
-            }
-            Record::FlowStart {
-                generation,
-                source_ip,
+                source_ip: Ipv4Addr::from(source_ip).to_string(),
                 source_port,
-                destination_ip,
+                destination_ip: Ipv4Addr::from(destination_ip).to_string(),
                 destination_port,
                 timestamp,
                 syn,
-            } => Py::new(
-                py,
-                FlowStart {
-                    generation,
-                    source_ip: Ipv4Addr::from(source_ip).to_string(),
-                    source_port,
-                    destination_ip: Ipv4Addr::from(destination_ip).to_string(),
-                    destination_port,
-                    timestamp,
-                    syn,
-                },
-            )?
-            .into_any(),
-            Record::Gap {
+            },
+        )?
+        .into_any(),
+        Record::Gap {
+            generation,
+            resume_sequence,
+            lost_bytes,
+            cause,
+            frames_seen,
+        } => Py::new(
+            py,
+            Gap {
                 generation,
                 resume_sequence,
                 lost_bytes,
                 cause,
                 frames_seen,
-            } => Py::new(
-                py,
-                Gap {
-                    generation,
-                    resume_sequence,
-                    lost_bytes,
-                    cause,
-                    frames_seen,
-                },
-            )?
-            .into_any(),
-            Record::Evicted {
+            },
+        )?
+        .into_any(),
+        Record::Evicted {
+            generation,
+            frames_seen,
+        } => Py::new(
+            py,
+            Evicted {
                 generation,
                 frames_seen,
-            } => Py::new(
-                py,
-                Evicted {
-                    generation,
-                    frames_seen,
-                },
-            )?
-            .into_any(),
-            Record::FlowClose {
+            },
+        )?
+        .into_any(),
+        Record::FlowClose {
+            generation,
+            cause,
+            frames_seen,
+        } => Py::new(
+            py,
+            FlowClose {
                 generation,
                 cause,
                 frames_seen,
-            } => Py::new(
-                py,
-                FlowClose {
-                    generation,
-                    cause,
-                    frames_seen,
-                },
-            )?
-            .into_any(),
-            Record::Rejected {
+            },
+        )?
+        .into_any(),
+        Record::Rejected {
+            reason,
+            timestamp,
+            source_port,
+        } => Py::new(
+            py,
+            Rejected {
                 reason,
                 timestamp,
                 source_port,
-            } => Py::new(
-                py,
-                Rejected {
-                    reason,
-                    timestamp,
-                    source_port,
-                },
-            )?
-            .into_any(),
-            Record::End => Py::new(py, End {})?.into_any(),
-        };
-        list.append(object)?;
-    }
-    Ok(list)
+            },
+        )?
+        .into_any(),
+        Record::End => Py::new(py, End {})?.into_any(),
+    };
+    Ok(object)
 }
 
 /// Packets in, ordered records out. See the capture hub plan for the contract.
 #[pyclass(module = "bdo_toolkit._framecore")]
-struct FrameCore {
-    inner: Mutex<Inner>,
-    counters: Arc<Counters>,
+pub(crate) struct FrameCore {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) counters: Arc<Counters>,
 }
 
 impl FrameCore {
     /// Run one call. A panic becomes `CoreError` and disables this core.
     fn run<R>(&self, work: impl FnOnce(&mut Inner, &Counters) -> R) -> PyResult<R> {
         let mut guard = self
+            .shared
             .inner
             .lock()
             .map_err(|_| CoreError::new_err("frame core lock is poisoned"))?;
@@ -418,17 +584,28 @@ impl FrameCore {
         let counters = Counters::default();
         counters.set(C::frames, frames_seen);
         Ok(Self {
-            inner: Mutex::new(Inner {
-                manager: FlowManager::new(limits, first_generation),
-                ports: PortSet::new(&ports),
-                wanted: OpcodeSet::none(),
-                windows: Windows::default(),
-                calls: 0,
-                hints,
-                service_clock,
-                latest_segment: None,
-                out: Output::default(),
-                failed: false,
+            shared: Arc::new(Shared {
+                ready: Condvar::new(),
+                space: Condvar::new(),
+                inner: Mutex::new(Inner {
+                    marks: Vec::new(),
+                    rejected_bytes: 0,
+                    fed: 0,
+                    idle: false,
+                    capturing: false,
+                    woken: false,
+                    held: false,
+                    manager: FlowManager::new(limits, first_generation),
+                    ports: PortSet::new(&ports),
+                    wanted: OpcodeSet::none(),
+                    windows: Windows::default(),
+                    calls: 0,
+                    hints,
+                    service_clock,
+                    latest_segment: None,
+                    out: Output::default(),
+                    failed: false,
+                }),
             }),
             counters: Arc::new(counters),
         })
@@ -568,6 +745,104 @@ impl FrameCore {
         records_to_python(py, out)
     }
 
+    /// With a capture attached: wait up to `timeout` seconds for records,
+    /// without the interpreter lock. Returns `(batches, quiet)`; see
+    /// `batches_to_python`. `quiet` means the time passed and the capture
+    /// read no packet during it and found the driver empty.
+    fn take<'py>(&self, py: Python<'py>, timeout: f64) -> PyResult<(Bound<'py, PyList>, bool)> {
+        let shared = Arc::clone(&self.shared);
+        let wait = Duration::try_from_secs_f64(timeout).unwrap_or(Duration::ZERO);
+        let taken = py.detach(move || {
+            let deadline = Instant::now() + wait;
+            let mut inner = shared.inner.lock().ok()?;
+            let fed = inner.fed;
+            let mut timed_out = false;
+            while inner.marks.is_empty() && !inner.woken && !inner.failed {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                inner = shared.ready.wait_timeout(inner, deadline - now).ok()?.0;
+            }
+            inner.woken = false;
+            let quiet = timed_out && inner.fed == fed && (inner.idle || !inner.capturing);
+            let batches = inner.take_batches();
+            drop(inner);
+            shared.space.notify_all();
+            Some((batches, quiet))
+        });
+        let Some(((out, marks), quiet)) = taken else {
+            return Err(CoreError::new_err("frame core lock is poisoned"));
+        };
+        // Reports an earlier failure of the core, if there was one.
+        self.run(|_, _| ())?;
+        Ok((batches_to_python(py, out, marks)?, quiet))
+    }
+
+    /// `service`, with what a capture left waiting before it, as batches.
+    fn service_batches<'py>(&self, py: Python<'py>, now: f64) -> PyResult<Bound<'py, PyList>> {
+        let (out, marks) = self.run(|inner, counters| {
+            inner.service_mark(now, counters);
+            inner.update_gauges(counters);
+            inner.take_batches()
+        })?;
+        self.shared.space.notify_all();
+        batches_to_python(py, out, marks)
+    }
+
+    /// `finish`, with what a capture left waiting before it, as batches.
+    fn finish_batches<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let (out, marks) = self.run(|inner, counters| {
+            let first = inner.out.records.len();
+            let clock = inner.latest_segment;
+            let frames = counters.get(C::frames);
+            inner.calls += 1;
+            let mut env = Env {
+                out: &mut inner.out,
+                wanted: &inner.wanted,
+                windows: &inner.windows,
+                call: inner.calls,
+                hints: &inner.hints,
+                counters,
+            };
+            inner.manager.finish(&mut env);
+            inner.out.records.push(Record::End);
+            inner.marks.push(Mark {
+                first,
+                timestamp: clock.unwrap_or(0.0),
+                service: true,
+                clock,
+                frames,
+                rejected: None,
+            });
+            inner.update_gauges(counters);
+            inner.take_batches()
+        })?;
+        self.shared.space.notify_all();
+        batches_to_python(py, out, marks)
+    }
+
+    /// Make a waiting or the next `take` return at once.
+    fn wake(&self) -> PyResult<()> {
+        self.run(|inner, _| inner.woken = true)?;
+        self.shared.ready.notify_all();
+        Ok(())
+    }
+
+    /// Keep a capture thread off the core until `release`: what it has fed
+    /// is then everything from before, and what it feeds after is framed
+    /// with whatever was set in between.
+    fn hold(&self) -> PyResult<()> {
+        self.run(|inner, _| inner.held = true)
+    }
+
+    fn release(&self) -> PyResult<()> {
+        self.run(|inner, _| inner.held = false)?;
+        self.shared.space.notify_all();
+        Ok(())
+    }
+
     /// `(frames, clock)`: frames found so far, wanted or not, and the latest
     /// timestamp of any TCP segment from a server port.
     fn progress(&self) -> PyResult<(u64, Option<f64>)> {
@@ -662,10 +937,16 @@ mod _framecore {
     #[pymodule_export]
     use super::{CoreError, End, Evicted, FlowClose, FlowStart, Frame, FrameCore, Gap, Rejected};
 
+    #[pymodule_export]
+    use super::capture::{
+        capture_default_route, capture_driver_version, capture_resolve, LiveCapture, ScriptedDriver,
+    };
+
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add("INTERFACE_VERSION", INTERFACE_VERSION)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+        module.add("PCAP_FUNCTIONS", driver::PCAP_FUNCTIONS.to_vec())?;
         Ok(())
     }
 }

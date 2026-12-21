@@ -15,6 +15,16 @@ compiled core when it is installed.
 The live sessions and replays of Raw, XP and Agris run on the selected core.
 Every other session uses the Python reassembler and framer whatever is
 selected.
+
+Live capture follows the core. With the compiled core on Windows, the
+sessions that feed captured bytes to the frame hub read the capture driver
+from a thread of the compiled core (the ``rust`` capture); everything else,
+and every session under the Python core or on another platform, captures
+through scapy (the ``python`` capture). ``BDO_TOOLKIT_CAPTURE`` is read
+once, at selection: ``python`` forces scapy's capture under the compiled
+core, and ``rust`` makes it an error when the compiled capture cannot be
+used. A compiled capture that is selected and then fails is an error, never
+a switch to the other one.
 """
 
 from __future__ import annotations
@@ -27,12 +37,15 @@ from types import ModuleType
 from typing import Literal, Optional
 
 # Must equal ``_framecore.INTERFACE_VERSION``.
-INTERFACE_VERSION = 6
+INTERFACE_VERSION = 7
 
 _EXTENSION = "bdo_toolkit._framecore"
 CORE_ENVIRONMENT_VARIABLE = "BDO_TOOLKIT_CORE"
 
+CAPTURE_ENVIRONMENT_VARIABLE = "BDO_TOOLKIT_CAPTURE"
+
 CoreName = Literal["rust", "python"]
+CaptureName = Literal["rust", "python"]
 
 
 class CoreUnavailableError(RuntimeError):
@@ -133,6 +146,68 @@ def active_core_summary() -> tuple[str, str]:
 
     try:
         info = core_info()
+    except CoreUnavailableError as exc:
+        return "unavailable", f"unavailable: {exc}"
+    return info.name, info.describe()
+
+
+@dataclass(frozen=True)
+class CaptureInfo:
+    """The live capture selected for this process."""
+
+    name: CaptureName
+    # Why scapy's capture is active; None for the compiled capture.
+    reason: Optional[str]
+
+    def describe(self) -> str:
+        if self.name == "rust":
+            return "rust capture (Npcap read by the compiled core)"
+        return f"python capture ({self.reason})"
+
+
+_selected_capture: Optional[CaptureInfo] = None
+
+
+def _select_capture() -> CaptureInfo:
+    wanted = os.environ.get(CAPTURE_ENVIRONMENT_VARIABLE, "").strip().lower()
+    if wanted not in ("", "python", "rust"):
+        raise CoreUnavailableError(
+            f"{CAPTURE_ENVIRONMENT_VARIABLE} must be 'python' or 'rust', got {wanted!r}"
+        )
+    if wanted == "python":
+        return CaptureInfo("python", f"{CAPTURE_ENVIRONMENT_VARIABLE}=python")
+    reason = None
+    if core_info().name != "rust":
+        reason = "the python core is active"
+    elif os.name != "nt":
+        reason = "the compiled capture reads Npcap, on Windows only"
+    if reason is None:
+        return CaptureInfo("rust", None)
+    if wanted == "rust":
+        raise CoreUnavailableError(f"{CAPTURE_ENVIRONMENT_VARIABLE}=rust, but {reason}")
+    return CaptureInfo("python", reason)
+
+
+def capture_info() -> CaptureInfo:
+    """Report the live capture this process uses; chosen once."""
+
+    global _selected_capture
+    info = _selected_capture
+    if info is None:
+        # Selecting the core takes the lock itself.
+        info = _select_capture()
+        with _lock:
+            if _selected_capture is None:
+                _selected_capture = info
+            info = _selected_capture
+    return info
+
+
+def active_capture_summary() -> tuple[str, str]:
+    """The active capture's name and one describing line; never raises."""
+
+    try:
+        info = capture_info()
     except CoreUnavailableError as exc:
         return "unavailable", f"unavailable: {exc}"
     return info.name, info.describe()

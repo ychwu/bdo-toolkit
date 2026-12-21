@@ -251,3 +251,17 @@ pub fn parse<'a>(link_type: u32, data: &'a [u8], ports: &PortSet) -> Parsed<'a> 
         fin: flags & 0x01 != 0,
     })
 }
+
+/// The TCP source port and IPv4 destination of a packet that has both
+/// headers: what a capture filter on port and host looks at.
+pub fn tcp_endpoints(link_type: u32, data: &[u8]) -> Option<(u16, u32)> {
+    let ip = &data[ipv4_offset(link_type, data).ok()?..];
+    if ip.len() < 20 || ip[9] != 6 || be16(ip, 6) & 0x1FFF != 0 {
+        return None;
+    }
+    let header = ((ip[0] & 0x0F) as usize) * 4;
+    if header < 20 || ip.len() < header + 4 {
+        return None;
+    }
+    Some((be16(ip, header), be32(ip, 16)))
+}

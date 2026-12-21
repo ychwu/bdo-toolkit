@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
+
+# The suite never opens an adapter. Sessions built by tests capture through
+# the Python capture, which the tests replace with a fake; the tests of the
+# compiled capture hand it a scripted driver instead of the real one.
+os.environ.setdefault("BDO_TOOLKIT_CAPTURE", "python")
 
 
 def pytest_configure(config: pytest.Config) -> None:
