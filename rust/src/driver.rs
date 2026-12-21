@@ -53,6 +53,8 @@ impl StartError {
 }
 
 /// How the adapter is opened: what scapy 2.7.0 sets today.
+// Read by the Npcap driver only; the scripted one records the rest.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct OpenConfig {
     pub snapshot_length: i32,
     pub promiscuous: bool,
