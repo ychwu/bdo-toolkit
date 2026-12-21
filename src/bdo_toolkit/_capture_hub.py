@@ -202,7 +202,12 @@ class CaptureHub(HubSession[None, None]):
             pass
         if capture.cleanup_incomplete or not capture.stopped:
             # Still holds its adapter; stop() is tried again at the end.
-            self._retired.append(capture)
+            self._keep_retired(capture)
+
+    def _keep_retired(self, capture: Any) -> None:
+        self._retired.append(capture)
+        with self._state_lock:
+            self._cleanup_incomplete = True
 
     def _capture_lost(self, error: BaseException) -> None:
         capture, self._capture = self._capture, None
@@ -234,7 +239,7 @@ class CaptureHub(HubSession[None, None]):
             capture.raise_if_failed()
         except Exception as exc:
             if capture is not None and getattr(capture, "cleanup_incomplete", False):
-                self._retired.append(capture)
+                self._keep_retired(capture)
             self._capture_error = exc
             self._attempts += 1
             wait = REOPEN_WAIT_SECONDS[min(self._attempts, len(REOPEN_WAIT_SECONDS) - 1)]
@@ -253,12 +258,19 @@ class CaptureHub(HubSession[None, None]):
         retired, self._retired = self._retired, []
         for capture in retired:
             try:
-                if not capture.stopped:
+                if not capture.stopped or capture.cleanup_incomplete:
                     capture.stop()
             except BaseException as exc:
-                self._retired.append(capture)
                 self._record_error(exc)
+            if capture.cleanup_incomplete or not capture.stopped:
+                self._retired.append(capture)
         super()._shutdown()
+        if self._retired:
+            # An earlier capture of this hub still holds its adapter.
+            with self._state_lock:
+                self._cleanup_incomplete = True
+            self._record_error(RuntimeError(
+                f"{self._label} native cleanup of an earlier capture is incomplete; retry stop()"))
 
     # Membership -----------------------------------------------------------
 

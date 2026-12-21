@@ -900,3 +900,32 @@ def test_features_can_be_attached_and_the_profile_changed_while_reopening(
         assert isinstance(read(late, 1)[0], RawMessage)
         assert read(again, 1)[0].net_xp == 0
         assert [type(item).__name__ for item in rest(xp_handle)] == ["ModuleInterrupted"]
+
+
+def test_a_lost_capture_that_cannot_be_stopped_is_reported_until_it_can(reopened: Captures) -> None:
+    def stuck() -> None:
+        first.stop_calls += 1
+        first.running = False
+        if first.stop_calls < 4:
+            first.cleanup_incomplete = True
+            raise RuntimeError("the capture thread did not end")
+        first.stopped, first.cleanup_incomplete = True, False
+
+    shared = hub.CaptureHub()
+    shared.start()
+    first = reopened[0]
+    first.stop = stuck  # type: ignore[method-assign]
+    assert not shared.health.cleanup_incomplete
+    first.running = False
+    until(lambda: shared.health.capture_restarts == 1)
+    # The hub goes on with a new capture and says the old one is not released.
+    assert shared.state == "capturing" and shared.health.cleanup_incomplete
+    assert not shared.health.capture_is_clean and first.stop_calls == 1
+    with pytest.raises(RuntimeError, match="did not end"):
+        shared.stop()
+    # The decode thread tried at its end, and stop() once more.
+    assert shared.health.cleanup_incomplete and first.stop_calls == 3 and reopened[1].stopped
+    # stop() can be called again, and the flag clears once the capture lets go.
+    with pytest.raises(RuntimeError):
+        shared.stop()
+    assert first.stop_calls == 4 and first.stopped and not shared.health.cleanup_incomplete
