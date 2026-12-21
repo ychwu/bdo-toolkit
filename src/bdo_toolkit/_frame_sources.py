@@ -116,6 +116,8 @@ class RustFrameSource:
                                       max_flows=MAX_FLOWS, max_pending_segments=MAX_PENDING_SEGMENTS,
                                       max_pending_bytes=MAX_PENDING_BYTES, idle_seconds=idle_seconds,
                                       first_generation=generations, frames_seen=frames)
+        # A live capture of the compiled core feeds this object itself.
+        self.capture_core = self._core
         self.set_wanted = self._core.set_wanted
         self.set_windows = self._core.set_windows
         self.service = self._core.service

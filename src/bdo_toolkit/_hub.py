@@ -163,6 +163,14 @@ class FrameHub:
         # Where the stream resumes after the gap being reported.
         self.gap_resume = 0
         self._live = self.live = live
+        # A capture thread of the compiled core feeds the source directly;
+        # set by the owner of that capture.
+        self.captured = False
+        # Called after everything one captured packet released was dispatched.
+        self.after_packet: Callable[[], None] | None = None
+        # Whether the owner ticks the modules after every packet; a compiled
+        # capture then ticks them wherever those packets moved the clock.
+        self.packet_ticks = True
         self._isolate = isolate
         self._flows: dict[int, FlowKey] = {}
         self._slots: tuple[ModuleSlot, ...] = ()
@@ -177,6 +185,8 @@ class FrameHub:
         # One per call of the source that can frame: a packet, a service,
         # the finish.
         self._call = 0
+        # What the modules were last ticked with, on a compiled capture.
+        self._ticked: tuple[int, float] = (0, 0.0)
         self._source.set_wanted(())
 
     # Membership -----------------------------------------------------------
@@ -271,6 +281,77 @@ class FrameHub:
         if slot.attached and not slot.call(action, *args):
             self.detach(slot)
 
+    # A capture thread of the compiled core -----------------------------------
+
+    @property
+    def capture_core(self) -> Any:
+        """What a compiled capture feeds: the frame core of the source in
+        use, or ``None`` on the Python core. A new one after ``restart``."""
+        return getattr(self._source, "capture_core", None)
+
+    def take(self, timeout: float, guard: Any = None) -> bool:
+        """Wait up to ``timeout`` seconds for what a compiled capture framed
+        and dispatch it. True when the time passed and the wire was quiet.
+        ``guard`` is a lock to hold while dispatching, not while waiting."""
+        batches, quiet = self.capture_core.take(timeout)
+        if batches:
+            if guard is None:
+                self._dispatch_batches(batches)
+            else:
+                with guard:
+                    self._dispatch_batches(batches)
+        return bool(quiet)
+
+    def caught_up(self) -> None:
+        """After ``take``, when packets were captured since the last call:
+        the count and clock every packet used to bring. The caller ticks."""
+        self._advance()
+        self._ticked = (self.messages, self.clock)
+
+    def _dispatch_batches(self, batches: list[Any]) -> None:
+        """Each batch is one call the capture thread made on the core: a
+        packet, or the service that packet's own time made due."""
+        after, first = self.after_packet, True
+        for timestamp, service, clock, frames, records, rejected in batches:
+            if after is not None and not service and not first:
+                after()
+            first = False
+            if not service and clock is not None and (
+                    frames > self._ticked[0] or clock > self._ticked[1]):
+                # Packets since the last batch moved the count or the clock.
+                # The modules get the tick those packets would have brought,
+                # before anything of this one.
+                self.messages = max(self.messages, frames)
+                self.clock = max(self.clock, clock)
+                self._ticked = (self.messages, self.clock)
+                if self.packet_ticks:
+                    self.tick()
+            if timestamp > self.observed_at:
+                self.observed_at = timestamp
+            if rejected is None:
+                self._dispatch(records)
+            else:
+                self._dispatch(records, rejected[0], rejected[1])
+        if after is not None and batches:
+            after()
+
+    def hold_capture(self) -> None:
+        """Keep a compiled capture off the core and dispatch what it framed:
+        whatever is set until ``release_capture`` applies from exactly the
+        next packet on."""
+        if self.captured:
+            self.capture_core.hold()
+            self.take(0.0)
+
+    def release_capture(self) -> None:
+        if self.captured:
+            self.capture_core.release()
+
+    def wake(self) -> None:
+        """Make a waiting ``take`` return; from any thread."""
+        if self.captured:
+            self.capture_core.wake()
+
     # Input ----------------------------------------------------------------
 
     def feed(self, link_type: int, timestamp: float, data: bytes) -> None:
@@ -295,9 +376,16 @@ class FrameHub:
     def service_gaps(self, now: float) -> int:
         """Expire gaps on the owner's clock; live owners only."""
         before = self.tcp_gap_resets
+        core = self.capture_core if self.captured else None
+        if core is not None:
+            # What the capture framed comes first, with its own times.
+            self.take(0.0)
         self.clock = max(self.clock, now)
         self.observed_at = max(self.observed_at, now)
-        self._dispatch(self._source.service(now))
+        if core is not None:
+            self._dispatch_batches(core.service_batches(now))
+        else:
+            self._dispatch(self._source.service(now))
         self._advance()
         return self.tcp_gap_resets - before
 
@@ -317,7 +405,10 @@ class FrameHub:
 
     def finish(self) -> None:
         """End of input: drain every connection."""
-        self._dispatch(self._source.finish())
+        if self.captured:
+            self._dispatch_batches(self.capture_core.finish_batches())
+        else:
+            self._dispatch(self._source.finish())
         self._advance()
         self.tick()
 

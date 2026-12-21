@@ -145,6 +145,10 @@ class ObservationSession[T, S]:
 
     def _request_stop(self) -> None:
         self._stop_requested.set()
+        self._wake()
+
+    def _wake(self) -> None:
+        """Make the decode thread look around now; from any thread."""
         self._packets.wake()
 
     def raise_if_failed(self) -> None:
@@ -240,6 +244,18 @@ class ObservationSession[T, S]:
         with self._state_lock:
             self._processed += 1
 
+    def _step(self, wait: float) -> None:
+        """Process one packet, or wait up to ``wait`` seconds for one."""
+        try:
+            packet = self._packets.get_nowait()
+        except Empty:
+            # No dequeued packet is outstanding here. A queued backlog
+            # must never be treated as a wall-clock TCP gap.
+            if not self._packets.wait(wait):
+                self._idle(time.time())
+        else:
+            self._process(packet)
+
     def _idle(self, now: float) -> None:
         """The wire was quiet and nothing is queued: advance the timers."""
         self._manager.service_gaps(now)
@@ -292,15 +308,7 @@ class ObservationSession[T, S]:
                     self._read_stats()
                     next_stats = time.monotonic() + _STATS_SECONDS
                 self._between_packets()
-                try:
-                    packet = self._packets.get_nowait()
-                except Empty:
-                    # No dequeued packet is outstanding here. A queued backlog
-                    # must never be treated as a wall-clock TCP gap.
-                    if not self._packets.wait(self._wait_seconds(next_stats, deadline)):
-                        self._idle(time.time())
-                else:
-                    self._process(packet)
+                self._step(self._wait_seconds(next_stats, deadline))
         except BaseException as exc:
             self._record_error(exc)
         finally:

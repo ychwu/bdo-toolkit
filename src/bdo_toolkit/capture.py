@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, RLock, Thread, Timer, current_thread
-from typing import Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from ._capture_backend import validate_server_ports
 from ._capture_options import LiveCaptureOptions
@@ -23,13 +23,14 @@ from ._capture_runtime import (
     _capture_is_clean,
 )
 from ._captured_packets import RAW_IP_LINK_TYPE, CapturedPacket, segment_packet
-from ._core import CoreName, core_info
+from ._core import CaptureName, core_info, CoreName
 from ._deposit_origin import DecrementSpec, DepositOriginTracker
 from ._engine import toolkit_event_from_record
 from ._frame_sources import iter_capture_file
 from ._framing import FrameMessageDecoder
 from ._hub import FrameHub, HubModule
 from ._profile_runtime import validate_runtime_profile
+from ._rust_capture import RustPacketCapture, rust_capture_selected
 from ._protocol import (
     BDOFrame,
     DEDUP_HISTORY_LIMIT,
@@ -95,6 +96,8 @@ class LiveCaptureHealth:
     capture_buffer_fallback: bool = False
     # Which packet-to-frame core produced these counts: "rust" or "python".
     core: CoreName = "python"
+    # Which live capture read the packets: "rust" or "python" (scapy).
+    capture: CaptureName = "python"
 
     @property
     def capture_is_clean(self) -> bool:
@@ -121,6 +124,7 @@ class LiveCaptureHealth:
             "capture_buffer_fallback": self.capture_buffer_fallback,
             "capture_is_clean": self.capture_is_clean,
             "core": self.core,
+            "capture": self.capture,
         }
         optional = {
             "pcap_received": self.pcap_received,
@@ -219,6 +223,10 @@ class _ItemEngine:
     @property
     def server_ports(self) -> frozenset[int]:
         return frozenset(self._hub.server_ports)
+
+    @property
+    def hub(self) -> FrameHub:
+        return self._hub
 
     @property
     def tcp_gap_resets(self) -> int:
@@ -953,7 +961,9 @@ class LiveCaptureSession:
         self._finalizing = Event()
         self._stopped = Event()
         self._started = False
-        self._capture: Optional[LivePacketCapture] = None
+        self._capture: Any = None
+        # The compiled capture feeds the hub from its own thread.
+        self._captured = False
         self._collector: Optional[_EventCollector] = None
         self._packet_handler: Optional[Callable[[object], None]] = None
         self._core: CoreName = core_info().name
@@ -1044,7 +1054,11 @@ class LiveCaptureSession:
             capture is not None and capture.buffer_error is not None
         )
         with self._state_lock:
-            packets_accepted = self._packets_accepted
+            packets_accepted = (
+                capture.packets
+                if self._captured and capture is not None
+                else self._packets_accepted
+            )
             packet_queue_peak = self._packet_queue_peak
             packet_queue_overflows = self._packet_queue_overflows
             event_queue_peak = self._event_queue_peak
@@ -1061,6 +1075,7 @@ class LiveCaptureSession:
             capture_buffer_bytes=capture_buffer_bytes,
             capture_buffer_fallback=capture_buffer_fallback,
             core=self._core,
+            capture="rust" if self._captured else "python",
         )
 
     @property
@@ -1096,15 +1111,34 @@ class LiveCaptureSession:
 
             packet_handler = make_packet_handler(collector.engine)
             self._core = getattr(collector.engine, "core", self._core)
-            live_capture = LivePacketCapture(
-                capture_options=self._live_options,
-                # This callback deliberately performs only one non-blocking
-                # queue handoff. Protocol decode and event backpressure live
-                # on the worker below, not Scapy's native capture thread.
-                on_packet=self._enqueue_packet,
-                # The packet reaches the worker as captured, undissected.
-                captured_bytes=True,
+            hub: Any = getattr(collector.engine, "hub", None)
+            self._captured = (
+                hub is not None
+                and rust_capture_selected()
+                and hub.capture_core is not None
             )
+            live_capture: Any
+            if self._captured:
+                # The capture thread feeds the hub; the worker below asks
+                # the hub for what it framed and does after each packet
+                # what feeding one does.
+                hub.captured = True
+                hub.packet_ticks = False
+                hub.after_packet = collector.flush
+                live_capture = RustPacketCapture(
+                    capture_options=self._live_options,
+                    core=hub.capture_core,
+                )
+            else:
+                live_capture = LivePacketCapture(
+                    capture_options=self._live_options,
+                    # This callback deliberately performs only one non-blocking
+                    # queue handoff. Protocol decode and event backpressure live
+                    # on the worker below, not Scapy's native capture thread.
+                    on_packet=self._enqueue_packet,
+                    # The packet reaches the worker as captured, undissected.
+                    captured_bytes=True,
+                )
             worker = Thread(
                 target=self._run_packet_worker,
                 name="bdo-toolkit-items",
@@ -1222,6 +1256,7 @@ class LiveCaptureSession:
 
         self._collector = None
         self._capture = None
+        self._captured = False
         self._packet_handler = None
         self._packet_worker = None
         self._packet_worker_stop_signaled = False
@@ -1384,6 +1419,9 @@ class LiveCaptureSession:
     def _run_packet_worker(self) -> None:
         """Decode FIFO packets and service gap clocks only at an idle boundary."""
 
+        if self._captured:
+            self._run_capture_worker()
+            return
         decode_enabled = True
         next_clock_service = time.monotonic() + self._POLL_INTERVAL_SECONDS
         while True:
@@ -1419,6 +1457,46 @@ class LiveCaptureSession:
                 # boundary too, so other idle flows do not starve their clock.
                 self._service_engine_clock()
                 next_clock_service = time.monotonic() + self._POLL_INTERVAL_SECONDS
+
+    def _run_capture_worker(self) -> None:
+        """The same work on a capture that feeds the hub itself.
+
+        The worker waits for what the capture framed, without the decoder
+        lock, and services the gap clocks only when the wire was quiet.
+        """
+
+        collector = self._collector
+        assert collector is not None
+        hub = collector.engine.hub
+        decode_enabled = True
+        while True:
+            if decode_enabled:
+                try:
+                    if hub.take(self._POLL_INTERVAL_SECONDS, self._decoder_lock):
+                        self._service_engine_clock()
+                except BaseException as exc:
+                    self._record_error(exc)
+                    self._stop_requested.set()
+                    decode_enabled = False
+            else:
+                # After decoder state fails, what is captured is discarded.
+                hub.capture_core.take(self._POLL_INTERVAL_SECONDS)
+            try:
+                stop = self._packet_queue.get_nowait() is _PACKET_WORKER_STOP
+            except Empty:
+                continue
+            if stop:
+                # The capture has ended by now. What it framed last is
+                # decoded before the end, as queued packets were.
+                try:
+                    if decode_enabled:
+                        hub.take(0.0, self._decoder_lock)
+                    else:
+                        hub.capture_core.take(0.0)
+                except BaseException as exc:
+                    self._record_error(exc)
+                    self._stop_requested.set()
+                return
 
     def _monitor_stop_request(self) -> None:
         """Monitor capture termination and stop without an active consumer."""
@@ -1488,6 +1566,9 @@ class LiveCaptureSession:
                     timeout=min(self._POLL_INTERVAL_SECONDS, remaining),
                 )
                 self._packet_worker_stop_signaled = True
+                collector = self._collector
+                if self._captured and collector is not None:
+                    collector.engine.hub.wake()
                 return True
             except Full:
                 continue

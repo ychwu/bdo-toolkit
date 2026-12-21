@@ -1,0 +1,414 @@
+"""Live sessions on the compiled capture, driven by a scripted driver."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from bdo_toolkit import CaptureIntegrityError, LiveCaptureOptions, _capture_hub, _rust_capture, hub
+from bdo_toolkit import _tracked_capture as live_module
+from bdo_toolkit._captured_packets import CapturedPacket
+from bdo_toolkit._hub import ModuleInterrupted, ModuleResumed
+from bdo_toolkit._rust_capture import CaptureDriverError
+from bdo_toolkit.raw import LiveRawSession, RawMessage
+from bdo_toolkit.xp import LiveXPSession
+
+from _support.frame_core import core_available
+from _support.framing import framing_profile
+from test_agris_profiles import LAYOUT as AGRIS
+from test_frame_core import frame as raw_frame
+from test_hub import SYN, HubCapture, Wire, until, xp
+from test_item_module import kinds
+from test_public_hub import read, rest, session
+from test_rust_capture import driver, play, stamped  # noqa: F401  (driver is a fixture)
+from test_xp import LAYOUT as XP
+
+pytestmark = pytest.mark.skipif(not core_available(), reason="compiled frame core is not built")
+
+
+@pytest.fixture
+def profile() -> Any:
+    return replace(framing_profile(), xp=XP, agris=AGRIS)
+
+
+def on_the_clock(packets: list[CapturedPacket]) -> list[CapturedPacket]:
+    """The packets with the times a driver's microsecond stamp gives them."""
+    return [CapturedPacket(item.link_type, stamped(item.timestamp), item.data) for item in packets]
+
+
+def readings(shared: hub.CaptureHub, handles: dict[str, Any]) -> dict[str, list[Any]]:
+    assert shared.state == "stopped"
+    return {
+        "xp": [(row.current_xp, row.net_xp, row.observed_at) for row in rest(handles["xp"])],
+        "agris": [(row.remaining_points, row.observed_at) for row in rest(handles["agris"])],
+        "items": sorted(kinds(rest(handles["items"]))),
+        "raw": [(row.opcode, row.payload, row.observed_at) for row in rest(handles["raw"])
+                if isinstance(row, RawMessage)],
+    }
+
+
+def four_features(profile: Any) -> tuple[hub.CaptureHub, dict[str, Any]]:
+    shared = hub.CaptureHub(profile=profile)
+    return shared, {"raw": shared.raw(), "xp": shared.xp(),
+                    "agris": shared.agris(expected_maximum_points=100_000), "items": shared.items()}
+
+
+# The public hub ---------------------------------------------------------------
+
+
+def test_the_hub_reads_the_same_from_either_capture(driver: Any, profile: Any,  # noqa: F811
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = on_the_clock(session(Wire()))
+
+    shared, handles = four_features(profile)
+    with shared:
+        assert shared.endpoint is not None and shared.endpoint.interface == "scripted0"
+        play(driver, *sent)
+        until(lambda: shared.health.packets_processed == len(sent))
+    compiled = readings(shared, handles)
+    health = shared.health
+    assert health.capture == "rust" and health.core == "rust" and health.capture_is_clean
+    assert health.packets_accepted == len(sent) and health.pcap_received == 0
+    assert health.capture_buffer_bytes == 64 * 1024 * 1024
+    assert driver.closed == 1 and shared.error is None
+
+    made: list[HubCapture] = []
+    monkeypatch.setattr(_rust_capture, "_scripted_driver", None)
+    monkeypatch.setattr(live_module, "LivePacketCapture",
+                        lambda **options: made.append(HubCapture(**options)) or made[-1])
+    shared, handles = four_features(profile)
+    with shared:
+        for packet in sent:
+            made[0].callback(packet)
+        until(lambda: shared.health.packets_processed == len(sent))
+    assert shared.health.capture == "python"
+    assert readings(shared, handles) == compiled
+    assert compiled["xp"] and compiled["agris"] and compiled["items"] and compiled["raw"]
+
+
+def test_a_live_hub_on_the_compiled_capture_loads_no_scapy() -> None:
+    code = """
+import sys
+from bdo_toolkit import _framecore, _rust_capture, hub
+from bdo_toolkit._captured_packets import segment_packet
+
+driver = _framecore.ScriptedDriver("scripted0", "192.0.2.2", 101)
+_rust_capture._scripted_driver = driver
+shared = hub.CaptureHub()
+raw = shared.raw()
+flow = dict(source_ip="192.0.2.1", source_port=8889, destination_ip="192.0.2.2", destination_port=40000)
+with shared:
+    driver.packet(1700000000, 0, segment_packet(sequence=999, payload=b"", syn=True, **flow))
+    driver.packet(1700000000, 500, segment_packet(sequence=1000, payload=bytes([7, 0, 0, 0x34, 0x12, 1, 2]), **flow))
+    message = raw.poll(10)
+    assert message is not None and message.opcode == 0x1234, message
+    assert shared.health.capture == "rust"
+loaded = [name for name in sys.modules if name == "scapy" or name.startswith("scapy.")]
+assert not loaded, loaded
+"""
+    # The child chooses for itself: the compiled core, whatever this run uses.
+    environment = {**os.environ, "BDO_TOOLKIT_CORE": "rust"}
+    environment.pop("BDO_TOOLKIT_CAPTURE", None)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=120, env=environment)
+
+
+def test_a_lost_adapter_reopens_the_hub(driver: Any, profile: Any,  # noqa: F811
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_capture_hub, "REOPEN_WAIT_SECONDS", (0.05, 0.05))
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        play(driver, wire.flag(SYN), wire.send(xp(100)), wire.send(xp(120)))
+        assert [row.net_xp for row in read(xp_handle, 2)] == [0, 20]
+        driver.fail("The interface disappeared (error code ERROR_DEVICE_REMOVED)")
+        notice = read(xp_handle, 1)[0]
+        assert isinstance(notice, ModuleInterrupted) and notice.cause == "capture_restarted"
+        assert "interface disappeared" in notice.reason
+        until(lambda: shared.health.capture_restarts == 1 and shared.state == "capturing")
+        assert shared.capture_error is None and len(driver.opened) == 2 and driver.closed == 1
+        # A new connection: nothing from before the break continues.
+        again = Wire()
+        again.at = wire.at + 5
+        play(driver, again.flag(SYN), again.send(xp(500)), again.send(xp(530)))
+        resumed, first, second = read(xp_handle, 3)
+        assert isinstance(resumed, ModuleResumed) and resumed.cause == "capture_restarted"
+        assert (first.net_xp, second.net_xp) == (0, 30)
+        assert shared.health.packets_processed == 6
+    assert driver.closed == 2 and shared.error is None
+
+
+def test_a_failed_reopen_is_tried_again(driver: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    monkeypatch.setattr(_capture_hub, "REOPEN_WAIT_SECONDS", (0.05, 0.05))
+    shared = hub.CaptureHub()
+    raw = shared.raw()
+    with shared:
+        driver.fail_open("no_adapter", "the adapter is gone")
+        driver.fail("The interface disappeared")
+        until(lambda: shared.state == "reopening" and isinstance(shared.capture_error, ValueError))
+        assert isinstance(read(raw, 1)[0], ModuleInterrupted)
+        time.sleep(0.2)
+        assert shared.running and shared.state == "reopening"
+        driver.fail_open()
+        until(lambda: shared.state == "capturing")
+        assert shared.health.capture_restarts == 1
+
+
+def test_a_feature_attached_while_packets_arrive_misses_nothing_after_its_first(driver: Any) -> None:  # noqa: F811
+    shared = hub.CaptureHub()
+    first = shared.raw(opcodes=[0x1000], queue_size=10)
+    wire = Wire()
+    packets = [wire.flag(SYN)] + [wire.send(raw_frame(0x2000 + index, 20)) for index in range(3000)]
+    with shared:
+        sender = threading.Thread(target=lambda: play(driver, *packets))
+        sender.start()
+        late = shared.raw(queue_size=5000)
+        sender.join()
+        until(lambda: shared.health.packets_processed == len(packets))
+    opcodes = [row.opcode for row in rest(late) if isinstance(row, RawMessage)]
+    assert first.poll(0) is None
+    # Whatever its first message is, every later one follows without a hole.
+    assert opcodes == list(range(opcodes[0] if opcodes else 0x2000 + 3000, 0x2000 + 3000))
+
+
+def test_the_drivers_drops_reach_the_features_as_a_loss(driver: Any, profile: Any) -> None:  # noqa: F811
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        play(driver, wire.flag(SYN), wire.send(xp(100)))
+        read(xp_handle, 1)
+        driver.set_stats((10, 4, 0))
+        notice = read(xp_handle, 1)[0]
+        assert isinstance(notice, ModuleInterrupted) and notice.cause == "packet_loss"
+        assert "dropped 4 packets" in notice.reason
+        until(lambda: shared.health.pcap_dropped == 4)
+        assert not shared.health.capture_is_clean and shared.running
+
+
+def test_stop_does_not_wait_for_the_wire(driver: Any) -> None:  # noqa: F811
+    shared = hub.CaptureHub()
+    shared.raw()
+    shared.start()
+    time.sleep(0.2)
+    began = time.monotonic()
+    shared.stop()
+    assert time.monotonic() - began < 1.0
+    assert driver.closed == 1 and shared.state == "stopped"
+
+
+def test_a_failed_open_raises_from_the_hubs_start(driver: Any) -> None:  # noqa: F811
+    driver.fail_open("no_driver", "live capture needs Npcap, and it could not be loaded")
+    shared = hub.CaptureHub()
+    with pytest.raises(OSError, match="needs Npcap"):
+        shared.start()
+    assert not shared.running and driver.closed == 0
+
+
+# Standalone sessions ----------------------------------------------------------
+
+
+def test_a_standalone_session_reads_through_the_compiled_capture(driver: Any, profile: Any) -> None:  # noqa: F811
+    wire = Wire()
+    with LiveXPSession(profile=profile) as live:
+        play(driver, wire.flag(SYN), wire.send(xp(100)), wire.send(raw_frame(0x7777, 30)),
+             wire.send(xp(145)))
+        rows = [live.poll(5), live.poll(5)]
+        assert [row.net_xp for row in rows if row is not None] == [0, 45]
+        until(lambda: live.health.packets_processed == 4)
+        assert live.health.capture == "rust" and live.health.capture_is_clean
+    assert live.stop_reason == "requested" and driver.closed == 1
+
+
+def test_a_standalone_session_fails_closed_on_a_lost_adapter_and_on_drops(driver: Any) -> None:  # noqa: F811
+    live = LiveRawSession()
+    live.start()
+    driver.fail("The interface disappeared")
+    until(lambda: live.error is not None)
+    with pytest.raises(CaptureDriverError, match="interface disappeared"):
+        live.stop()
+    assert driver.closed == 1
+
+    dropping = LiveRawSession()
+    dropping.start()
+    driver.set_stats((10, 1, 0))
+    until(lambda: dropping.error is not None, seconds=10)
+    with pytest.raises(CaptureIntegrityError, match="dropped packets"):
+        dropping.stop()
+
+
+def test_a_rejected_packet_raises_what_the_python_capture_raises(driver: Any,  # noqa: F811
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = Wire()
+    opening = wire.flag(SYN)
+    broken = bytearray(wire.send(raw_frame(0x1111, 20)).data)
+    broken[14 + 6] |= 0x20  # more fragments follow
+    live = LiveRawSession()
+    live.start()
+    play(driver, opening)
+    driver.packet(1_700_000_000, 0, bytes(broken))
+    until(lambda: live.error is not None)
+    with pytest.raises(ValueError) as compiled:
+        live.stop()
+
+    made: list[HubCapture] = []
+    monkeypatch.setattr(_rust_capture, "_scripted_driver", None)
+    monkeypatch.setattr(live_module, "LivePacketCapture",
+                        lambda **options: made.append(HubCapture(**options)) or made[-1])
+    live = LiveRawSession()
+    live.start()
+    made[0].callback(opening)
+    made[0].callback(CapturedPacket(1, 1_700_000_000.0, bytes(broken)))
+    until(lambda: live.error is not None)
+    with pytest.raises(ValueError) as reference:
+        live.stop()
+    assert str(compiled.value) == str(reference.value) and "fragmented" in str(reference.value)
+
+
+def test_a_gap_expires_on_the_wall_clock_once_the_wire_is_quiet(driver: Any, profile: Any) -> None:  # noqa: F811
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        play(driver, wire.flag(SYN), wire.send(xp(100)))
+        read(xp_handle, 1)
+        wire.lose()
+        play(driver, wire.send(xp(130)))
+        notice = xp_handle.poll(10)
+        assert isinstance(notice, ModuleInterrupted) and notice.cause == "tcp_gap"
+        assert shared.health.tcp_gap_resets == 1
+
+
+def test_options_reach_the_driver(driver: Any) -> None:  # noqa: F811
+    driver.add_name("Ethernet", "device-of-ethernet")
+    options = LiveCaptureOptions(interface="Ethernet", local_ip="10.1.2.3", ports=(9001,))
+    with hub.CaptureHub(live_options=options) as shared:
+        endpoint = shared.endpoint
+    assert endpoint is not None and endpoint.to_dict() == {
+        "interface": "Ethernet", "local_ip": "10.1.2.3",
+        "bpf_filter": "tcp and (src port 9001) and dst host 10.1.2.3"}
+    assert driver.opened == [("device-of-ethernet", endpoint.bpf_filter, 64 * 1024 * 1024)]
+
+
+# Grind and live item capture --------------------------------------------------
+
+
+def grind_packets() -> list[CapturedPacket]:
+    import test_grind
+
+    return on_the_clock([CapturedPacket(1, float(item.time), bytes(item))
+                         for item in test_grind.packets(test_grind.traffic())])
+
+
+def grind_rows(owner: Any) -> list[Any]:
+    return [repr(row) for row in owner.events()]
+
+
+def test_grind_reads_the_same_from_either_capture(driver: Any, tmp_path: Any,  # noqa: F811
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_grind
+    from bdo_toolkit.grind import session as grind_module
+
+    grind_profile = test_grind.profile.__wrapped__(tmp_path)
+    sent = grind_packets()
+    owner = test_grind.session(grind_profile)
+    with owner:
+        play(driver, *sent)
+        until(lambda: owner.health.packets_processed == len(sent))
+        assert owner.health.capture == "rust" and owner.health.capture_is_clean
+    compiled = grind_rows(owner)
+    assert owner.stop_reason == "requested" and driver.closed == 1
+    assert owner.status.xp.reading.net_xp == 130
+    assert owner.status.agris.balance.remaining_points == 99920
+
+    made: list[HubCapture] = []
+    monkeypatch.setattr(_rust_capture, "_scripted_driver", None)
+    monkeypatch.setattr(grind_module, "LivePacketCapture",
+                        lambda **options: made.append(HubCapture(**options)) or made[-1])
+    owner = test_grind.session(grind_profile)
+    with owner:
+        for packet in sent:
+            made[0].callback(packet)
+        until(lambda: owner.health.packets_processed == len(sent))
+        assert owner.health.capture == "python"
+    assert grind_rows(owner) == compiled and len(compiled) >= 7
+
+
+def test_grind_fails_closed_on_a_gap_and_on_a_lost_adapter(driver: Any, tmp_path: Any) -> None:  # noqa: F811
+    import test_grind
+
+    grind_profile = test_grind.profile.__wrapped__(tmp_path)
+    sent = grind_packets()
+    owner = test_grind.session(grind_profile)
+    owner.start()
+    play(driver, *sent[:3], *sent[4:])
+    until(lambda: owner.error is not None, seconds=10)
+    with pytest.raises(CaptureIntegrityError):
+        owner.stop()
+
+    owner = test_grind.session(grind_profile)
+    owner.start()
+    driver.fail("The interface disappeared")
+    until(lambda: owner.error is not None)
+    with pytest.raises(CaptureDriverError, match="interface disappeared"):
+        owner.stop()
+
+
+def test_live_item_capture_reads_the_same_from_either_capture(driver: Any, tmp_path: Any,  # noqa: F811
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    import test_grind
+    from bdo_toolkit import LiveCaptureSession
+    from bdo_toolkit import capture as capture_module
+
+    grind_profile = test_grind.profile.__wrapped__(tmp_path)
+    sent = grind_packets()
+
+    def rows(live: Any) -> list[Any]:
+        found = []
+        while (event := live.poll(0.5)) is not None:
+            found.append(repr(event))
+        return found
+
+    live = LiveCaptureSession(opcode_profile=grind_profile)
+    with live:
+        play(driver, *sent)
+        until(lambda: live.health.packets_accepted == len(sent))
+        compiled = rows(live)
+        health = live.health
+        assert health.capture == "rust" and health.capture_is_clean
+        assert live.endpoint is not None and live.endpoint.interface == "scripted0"
+    assert driver.closed == 1 and live.error is None
+
+    class ItemCapture(HubCapture):
+        buffer_error = None
+
+    made: list[HubCapture] = []
+    monkeypatch.setattr(_rust_capture, "_scripted_driver", None)
+    monkeypatch.setattr(capture_module, "LivePacketCapture",
+                        lambda **options: made.append(ItemCapture(**options)) or made[-1])
+    live = LiveCaptureSession(opcode_profile=grind_profile)
+    with live:
+        for packet in sent:
+            made[0].callback(packet)
+        reference = rows(live)
+        assert live.health.capture == "python"
+    assert compiled == reference and len(compiled) >= 2
+
+
+def test_live_item_capture_ends_on_a_lost_adapter(driver: Any, tmp_path: Any) -> None:  # noqa: F811
+    import test_grind
+    from bdo_toolkit import LiveCaptureSession
+
+    live = LiveCaptureSession(opcode_profile=test_grind.profile.__wrapped__(tmp_path))
+    live.start()
+    driver.fail("The interface disappeared")
+    with pytest.raises(CaptureDriverError, match="interface disappeared"):
+        list(live.events())
+    assert live.stopped and live.stop_reason == "error" and driver.closed == 1

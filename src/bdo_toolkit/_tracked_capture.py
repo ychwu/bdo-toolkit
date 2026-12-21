@@ -3,6 +3,7 @@
 Raw, XP and Agris share this plumbing. Nothing is isolated here: whatever the
 module raises ends the replay or session, and every loss fails closed.
 """
+import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
 from dataclasses import asdict, dataclass
@@ -13,10 +14,11 @@ from typing import Any, NoReturn, Self, cast
 from ._capture_options import LiveCaptureOptions
 from ._capture_runtime import LivePacketCapture
 from ._captured_packets import CapturedPacket, open_captured_packet_writer
-from ._core import CoreName
+from ._core import CaptureName, CoreName
 from ._frame_sources import iter_capture_file
 from ._hub import FrameHub, HubModule
 from ._observation_session import ObservationSession
+from ._rust_capture import RustPacketCapture, rust_capture_selected
 
 # Readings one packet may release at once, e.g. when a held-back gap fills.
 MAX_PENDING_READINGS = 4096
@@ -52,6 +54,8 @@ class CaptureHealth:
     cleanup_incomplete: bool = False
     # Which packet-to-frame core produced these counts: "rust" or "python".
     core: CoreName = "python"
+    # Which live capture read the packets: "rust" or "python" (scapy).
+    capture: CaptureName = "python"
 
     @property
     def capture_is_clean(self) -> bool:
@@ -164,18 +168,91 @@ class HubSession[R, S](ObservationSession[R, S]):
 
     def __init__(self, *, label: str, hub: FrameHub, snapshot: Callable[[], S],
                  live_options: LiveCaptureOptions, capture_seconds: float | None,
-                 save_pcap: str | Path | None) -> None:
+                 save_pcap: str | Path | None, manager: Any = None,
+                 after_packet: Callable[[], None] | None = None) -> None:
+        """``manager`` stands between the session and the hub when the hub
+        has an owner of its own; that owner ticks nothing per packet and
+        has ``after_packet`` done after each one instead."""
         self._hub = hub
-        super().__init__(label=label, snapshot=snapshot, manager=hub, refresh=hub.tick,
+        # The compiled capture feeds the frame core from its own thread;
+        # chosen once, when the session is built.
+        self._captured = hub.captured = (rust_capture_selected() and hub.capture_core is not None
+                                         and save_pcap is None)
+        # Packets of earlier captures of this session, and of the one open now.
+        self._captured_before = self._captured_seen = 0
+        if manager is not None:
+            hub.packet_ticks = False
+            hub.after_packet = after_packet
+        super().__init__(label=label, snapshot=snapshot, manager=manager or hub,
+                         refresh=hub.tick if manager is None else lambda now: None,
                          live_options=live_options, capture_seconds=capture_seconds, save_pcap=save_pcap,
-                         capture_factory=lambda **kw: LivePacketCapture(captured_bytes=True, **kw),
+                         capture_factory=self._open_capture,
                          handler_factory=lambda manager: self._feed,
                          writer_factory=lambda path: open_captured_packet_writer(path),
-                         next_due=hub.next_deadline)
+                         # An owner of its own keeps its short idle wait on
+                         # the Python capture, as before.
+                         next_due=hub.next_deadline if manager is None or self._captured else None)
+
+    def _open_capture(self, *, capture_options: LiveCaptureOptions, on_packet: Any) -> Any:
+        if not self._captured:
+            return self._python_capture(capture_options=capture_options, on_packet=on_packet)
+        self._captured_before += self._captured_seen
+        self._captured_seen = 0
+        # The frame core in use now: a reopened capture feeds the new one.
+        return RustPacketCapture(capture_options=capture_options, core=self._hub.capture_core)
+
+    def _python_capture(self, **options: Any) -> Any:
+        return LivePacketCapture(captured_bytes=True, **options)
 
     def _feed(self, packet: object) -> None:
         assert isinstance(packet, CapturedPacket)
         self._hub.feed(packet.link_type, packet.timestamp, packet.data)
+
+    def _wake(self) -> None:
+        super()._wake()
+        if self._captured:
+            self._hub.wake()
+
+    def _captured_packets(self) -> int:
+        capture = self._capture
+        if isinstance(capture, RustPacketCapture):
+            self._captured_seen = capture.packets
+        return self._captured_before + self._captured_seen
+
+    def _step(self, wait: float) -> None:
+        if not self._captured:
+            super()._step(wait)
+            return
+        before = self._captured_seen
+        quiet = self._hub.take(wait)
+        packets = self._captured_packets()
+        if self._captured_seen != before:
+            # What every packet used to bring: the count, the clock, a tick.
+            self._hub.caught_up()
+            self._refresh(None)
+            self._update_status()
+            with self._state_lock:
+                self._accepted = self._processed = packets
+        if quiet:
+            self._idle(time.time())
+
+    def _take_rest(self) -> None:
+        """After the capture stopped: dispatch what it framed before that."""
+        if self._captured:
+            self._hub.take(0.0)
+            self._hub.caught_up()
+            packets = self._captured_packets()
+            with self._state_lock:
+                self._accepted = self._processed = packets
+
+    def _shutdown(self) -> None:
+        try:
+            super()._shutdown()
+        finally:
+            if self._captured:
+                packets = self._captured_packets()
+                with self._state_lock:
+                    self._accepted = self._processed = packets
 
     def _health_counts(self) -> dict[str, Any]:
         """What every health type reports about a live capture."""
@@ -186,7 +263,8 @@ class HubSession[R, S](ObservationSession[R, S]):
                     "pcap_received": self._stats.received, "pcap_dropped": self._stats.dropped,
                     "pcap_interface_dropped": self._stats.interface_dropped,
                     "capture_buffer_bytes": self._stats.capture_buffer_bytes,
-                    "cleanup_incomplete": self._cleanup_incomplete, "core": self._hub.core}
+                    "cleanup_incomplete": self._cleanup_incomplete, "core": self._hub.core,
+                    "capture": "rust" if self._captured else "python"}
 
 
 class TrackedLiveSession[R, S](HubSession[R, S]):

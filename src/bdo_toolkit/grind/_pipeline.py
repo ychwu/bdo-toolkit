@@ -144,6 +144,16 @@ class GrindPipeline:
         self.engine.feed(link_type, timestamp, data)
         self._check_loss()
 
+    @property
+    def hub(self) -> FrameHub:
+        return self._hub
+
+    def after_packet(self) -> None:
+        """What ``feed`` does after the hub, for a capture that feeds the
+        hub itself."""
+        self.collector.flush()
+        self._check_loss()
+
     def process_tcp_segment(self, *, source_ip: str, source_port: int, destination_ip: str,
                             destination_port: int, sequence: int, payload: bytes, timestamp: float,
                             syn: bool = False, rst: bool = False, fin: bool = False) -> None:

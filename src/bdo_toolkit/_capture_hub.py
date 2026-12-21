@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from ._capture_options import LiveCaptureOptions
 from ._captured_packets import CapturedPacket, LinkTypeChanged
-from ._core import CoreName
+from ._core import CaptureName, CoreName
 from ._hub import FrameHub, HubModule
 from ._observation_session import CALLER_WAIT_SECONDS
 from ._tracked_capture import HubSession, checked_live_options
@@ -70,6 +70,8 @@ class HubHealth:
     capture_buffer_bytes: int | None = None
     cleanup_incomplete: bool = False
     core: CoreName = "python"
+    # Which live capture reads the packets: "rust" or "python" (scapy).
+    capture: CaptureName = "python"
     # How often a lost capture was opened again. The driver's counters
     # (pcap_*) are those of the capture open now.
     capture_restarts: int = 0
@@ -210,9 +212,12 @@ class CaptureHub(HubSession[None, None]):
             self._cleanup_incomplete = True
 
     def _capture_lost(self, error: BaseException) -> None:
-        capture, self._capture = self._capture, None
-        self._capture_started = False
+        capture = self._capture
         self._retire(capture)
+        # Its thread has ended, so this is everything it framed.
+        self._take_rest()
+        self._capture = None
+        self._capture_started = False
         # What it had captured is still read, then nothing from before the
         # break continues.
         while True:
@@ -315,12 +320,20 @@ class CaptureHub(HubSession[None, None]):
                 command.run()
         if current_thread() is self._worker:
             return
-        self._packets.wake()
+        self._wake()
         command.result()
 
     def _between_packets(self) -> None:
-        while self._commands:
-            self._commands.popleft().run()
+        if not self._commands:
+            return
+        # A compiled capture is held off the core meanwhile, so that what a
+        # command changes applies from exactly the next packet on.
+        self._hub.hold_capture()
+        try:
+            while self._commands:
+                self._commands.popleft().run()
+        finally:
+            self._hub.release_capture()
 
     # Decode thread --------------------------------------------------------
 
