@@ -14,6 +14,7 @@ adapters and closing. See ``rust/src/driver.rs`` for the list.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from threading import Lock
 from typing import Any, Optional
 
@@ -34,6 +35,9 @@ _STOP_TIMEOUT_SECONDS = 2.0
 # the driver counts as dropped: one loss path, the same as today's.
 MAX_WAITING_RECORDS = 32768
 MAX_WAITING_BYTES = 32 * 1024 * 1024
+# An adapter chosen by the default route is looked up again after this long
+# without a packet, and as often while it stays quiet.
+QUIET_RECHECK_SECONDS = 30.0
 
 # Tests hand in a scripted driver here; None reads Npcap.
 _scripted_driver: Any = None
@@ -48,6 +52,26 @@ class CaptureDriverError(OSError):
     """The capture driver reported an error and the capture ended."""
 
 
+class RustCaptureFile:
+    """The capture file a compiled capture writes from its own thread.
+
+    It holds the bytes, the driver's timestamps and the link type, in the
+    form the Python capture saves. One file outlives a reopened capture.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.file = load_frame_core().CaptureFile(path)
+
+    @property
+    def stopped_because(self) -> Optional[str]:
+        """Why saving ended before the capture, if it did."""
+        reason: Optional[str] = self.file.stopped_because
+        return reason
+
+    def close(self) -> None:
+        self.file.close()
+
+
 class RustPacketCapture:
     """Single-use owner of one passive capture thread in the compiled core."""
 
@@ -59,6 +83,7 @@ class RustPacketCapture:
         capture_buffer_bytes: int = DEFAULT_CAPTURE_BUFFER_BYTES,
         require_capture_buffer: bool = False,
         startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
+        save: Optional[RustCaptureFile] = None,
     ) -> None:
         if not isinstance(capture_options, PacketCaptureOptions):
             raise TypeError("capture_options must be a PacketCaptureOptions")
@@ -83,6 +108,7 @@ class RustPacketCapture:
         self._require_buffer = require_capture_buffer
         self._startup_timeout = float(startup_timeout)
         self._driver = _scripted_driver
+        self._save = save
         self._lock = Lock()
         self._state_lock = Lock()
         self._capture: Any = None
@@ -185,6 +211,8 @@ class RustPacketCapture:
                 max_records=MAX_WAITING_RECORDS,
                 max_bytes=MAX_WAITING_BYTES,
                 driver=self._driver,
+                save=self._save.file if self._save is not None else None,
+                recheck_seconds=QUIET_RECHECK_SECONDS,
             )
             self._capture = capture
             try:

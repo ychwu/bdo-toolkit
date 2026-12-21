@@ -40,14 +40,19 @@ class _SavedCapture:
 
     def __init__(self, writer: Any) -> None:
         self._writer = writer
-        self.stopped_because: str | None = None
+        self._stopped_because: str | None = None
+
+    @property
+    def stopped_because(self) -> str | None:
+        # A compiled capture writes the file itself and keeps the reason.
+        return self._stopped_because or getattr(self._writer, "stopped_because", None)
 
     def write(self, packet: CapturedPacket) -> None:
-        if self.stopped_because is None:
+        if self._stopped_because is None:
             try:
                 self._writer.write(packet)
             except LinkTypeChanged as exc:
-                self.stopped_because = f"saving stopped: {exc}"
+                self._stopped_because = f"saving stopped: {exc}"
 
     def close(self) -> None:
         self._writer.close()

@@ -1,5 +1,6 @@
 """Types of the compiled frame core (built from ``rust/``)."""
 
+import os
 from collections.abc import Iterable
 from typing import Literal, final
 
@@ -167,6 +168,14 @@ class ScriptedDriver:
     def pending(self) -> int: ...
 
 @final
+class CaptureFile:
+    def __new__(cls, path: str | os.PathLike[str]) -> CaptureFile: ...
+    def close(self) -> None: ...
+    @property
+    def stopped_because(self) -> str | None: ...
+    @property
+    def closed(self) -> bool: ...
+
 class LiveCapture:
     def __new__(
         cls,
@@ -182,6 +191,8 @@ class LiveCapture:
         max_records: int = 32768,
         max_bytes: int = 33554432,
         driver: ScriptedDriver | None = None,
+        save: CaptureFile | None = None,
+        recheck_seconds: float | None = None,
     ) -> LiveCapture: ...
     def start(self, timeout: float) -> tuple[str, str | None, str | None, int | None, str | None, int]: ...
     def stop(self, timeout: float) -> bool: ...

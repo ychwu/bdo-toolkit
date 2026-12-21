@@ -412,3 +412,204 @@ def test_live_item_capture_ends_on_a_lost_adapter(driver: Any, tmp_path: Any) ->
     with pytest.raises(CaptureDriverError, match="interface disappeared"):
         list(live.events())
     assert live.stopped and live.stop_reason == "error" and driver.closed == 1
+
+
+# Saving -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("suffix", [".pcap", ".pcapng"])
+def test_the_saved_file_is_the_one_the_python_capture_writes(driver: Any, tmp_path: Any,  # noqa: F811
+                                                             suffix: str) -> None:
+    from bdo_toolkit._captured_packets import open_captured_packet_writer
+
+    wire = Wire()
+    sent = on_the_clock([wire.flag(SYN)] + [wire.send(raw_frame(0x1000 + index, 20 + index))
+                                           for index in range(40)])
+    reference = tmp_path / f"python{suffix}"
+    writer = open_captured_packet_writer(reference)
+    for packet in sent:
+        writer.write(packet)
+    writer.close()
+
+    saved = tmp_path / "folder" / f"compiled{suffix}"
+    with LiveRawSession(save_pcap=saved) as live:
+        play(driver, *sent)
+        until(lambda: live.health.packets_processed == len(sent))
+        assert live.health.capture == "rust"
+        if suffix == ".pcap":
+            # Every packet is in the file as soon as it is read.
+            assert saved.read_bytes() == reference.read_bytes()
+    assert saved.read_bytes() == reference.read_bytes()
+
+    empty = tmp_path / f"empty{suffix}"
+    with LiveRawSession(save_pcap=empty):
+        pass
+    nothing = tmp_path / f"nothing{suffix}"
+    open_captured_packet_writer(nothing).close()
+    assert empty.read_bytes() == nothing.read_bytes()
+
+
+@pytest.mark.parametrize("suffix", [".pcap", ".pcapng"])
+def test_a_saved_capture_replays_to_the_live_readings(driver: Any, profile: Any, tmp_path: Any,  # noqa: F811
+                                                      suffix: str) -> None:
+    from bdo_toolkit.raw import replay_raw
+    from bdo_toolkit.xp import replay_xp
+
+    saved = tmp_path / f"session{suffix}"
+    sent = on_the_clock(session(Wire()))
+    shared = hub.CaptureHub(profile=profile, save_pcap=saved)
+    handles = {"raw": shared.raw(), "xp": shared.xp()}
+    with shared:
+        play(driver, *sent)
+        until(lambda: shared.health.packets_processed == len(sent))
+    assert shared.health.capture == "rust" and shared.health.saving_stopped is None
+    live_raw = [(row.opcode, row.payload, row.observed_at) for row in rest(handles["raw"])
+                if isinstance(row, RawMessage)]
+    live_xp = [(row.current_xp, row.net_xp, row.observed_at) for row in rest(handles["xp"])]
+    with replay_raw(saved) as replayed:
+        assert [(row.opcode, row.payload, row.observed_at) for row in replayed] == live_raw
+    with replay_xp(saved, profile=profile) as replayed:
+        assert [(row.current_xp, row.net_xp, row.observed_at) for row in replayed] == live_xp
+    assert live_raw and live_xp
+
+
+def test_an_existing_capture_file_is_never_overwritten(driver: Any, tmp_path: Any) -> None:  # noqa: F811
+    saved = tmp_path / "kept.pcap"
+    saved.write_bytes(b"kept")
+    live = LiveRawSession(save_pcap=saved)
+    with pytest.raises(FileExistsError):
+        live.start()
+    assert saved.read_bytes() == b"kept" and driver.opened == []
+    from bdo_toolkit import _framecore
+
+    with pytest.raises(FileExistsError):
+        _framecore.CaptureFile(saved)
+    with pytest.raises(ValueError, match="must end in"):
+        _framecore.CaptureFile(tmp_path / "capture.txt")
+
+
+def test_the_file_goes_on_after_a_reopen_until_the_link_type_changes(driver: Any, profile: Any,  # noqa: F811
+                                                                     tmp_path: Any,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    from bdo_toolkit.raw import replay_raw
+
+    monkeypatch.setattr(_capture_hub, "REOPEN_WAIT_SECONDS", (0.05, 0.05))
+    saved = tmp_path / "long.pcap"
+    shared = hub.CaptureHub(profile=profile, save_pcap=saved)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        play(driver, wire.flag(SYN), wire.send(xp(100)))
+        until(lambda: shared.health.packets_processed == 2)
+        driver.fail("The interface disappeared")
+        until(lambda: shared.health.capture_restarts == 1 and shared.state == "capturing")
+        play(driver, wire.send(xp(120)))
+        until(lambda: shared.health.packets_processed == 3)
+        assert shared.health.saving_stopped is None
+        # The next adapter hands over packets without an Ethernet header.
+        driver.set_link_type(101)
+        driver.fail("The interface disappeared")
+        until(lambda: shared.health.capture_restarts == 2 and shared.state == "capturing")
+        for value in (150, 180):
+            packet = wire.send(xp(value))
+            driver.packet(int(packet.timestamp), 0, packet.data[14:])
+        until(lambda: shared.health.packets_processed == 5)
+        assert "link types 1 and 101" in (shared.health.saving_stopped or "")
+        assert shared.running and shared.state == "capturing"
+        values = [row.current_xp for row in rest(xp_handle) if hasattr(row, "current_xp")]
+        assert values == [100, 120, 150, 180]
+    with replay_raw(saved) as replayed:
+        assert len(list(replayed)) == 2
+
+
+def test_grind_saves_through_the_compiled_capture(driver: Any, tmp_path: Any) -> None:  # noqa: F811
+    import test_grind
+    from bdo_toolkit import replay_pcap
+
+    grind_profile = test_grind.profile.__wrapped__(tmp_path)
+    saved = tmp_path / "grind.pcapng"
+    sent = grind_packets()
+    owner = test_grind.session(grind_profile, save_pcap=saved)
+    with owner:
+        play(driver, *sent)
+        until(lambda: owner.health.packets_processed == len(sent))
+        assert owner.health.capture == "rust"
+    live = [(row.item_id, row.quantity) for row in owner.events() if hasattr(row, "item_id")]
+    replayed = [(row.item_id, row.quantity)
+                for row in replay_pcap(saved, opcode_profile=grind_profile)
+                if row.event_type == "item_received" and row.source == "Mob Drop"]
+    assert live == replayed and live
+
+
+# The quiet recheck --------------------------------------------------------------
+
+
+def test_a_quiet_automatic_adapter_is_looked_up_again_and_kept(driver: Any,  # noqa: F811
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_rust_capture, "QUIET_RECHECK_SECONDS", 0.15)
+    shared = hub.CaptureHub()
+    shared.raw()
+    with shared:
+        until(lambda: driver.route_lookups >= 4)
+        # A lookup that fails changes nothing either.
+        driver.fail_default("no_adapter", "no route")
+        before = driver.route_lookups
+        until(lambda: driver.route_lookups >= before + 2)
+        assert shared.state == "capturing" and shared.health.capture_restarts == 0
+        assert len(driver.opened) == 1 and shared.capture_error is None
+
+
+def test_packets_put_the_recheck_off(driver: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    monkeypatch.setattr(_rust_capture, "QUIET_RECHECK_SECONDS", 0.4)
+    shared = hub.CaptureHub()
+    shared.raw()
+    wire = Wire()
+    with shared:
+        play(driver, wire.flag(SYN))
+        for index in range(12):
+            time.sleep(0.1)
+            play(driver, wire.send(raw_frame(0x1000 + index, 20)))
+        assert driver.route_lookups == 1, "only the lookup that chose the adapter"
+
+
+def test_a_moved_default_route_reopens_the_hub_on_the_new_adapter(driver: Any, profile: Any,  # noqa: F811
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_rust_capture, "QUIET_RECHECK_SECONDS", 0.15)
+    monkeypatch.setattr(_capture_hub, "REOPEN_WAIT_SECONDS", (0.05, 0.05))
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        play(driver, wire.flag(SYN), wire.send(xp(100)))
+        read(xp_handle, 1)
+        driver.set_default("scripted1", "192.0.2.9")
+        notice = read(xp_handle, 1)[0]
+        assert isinstance(notice, ModuleInterrupted) and notice.cause == "capture_restarted"
+        assert "default route moved from scripted0 to scripted1" in notice.reason
+        until(lambda: shared.health.capture_restarts == 1 and shared.state == "capturing")
+        assert [opened[0] for opened in driver.opened] == ["scripted0", "scripted1"]
+        assert shared.endpoint is not None and shared.endpoint.local_ip == "192.0.2.9"
+        time.sleep(0.5)
+        assert shared.health.capture_restarts == 1, "the same adapter is not opened again"
+
+
+def test_a_named_adapter_is_never_looked_up_again(driver: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    monkeypatch.setattr(_rust_capture, "QUIET_RECHECK_SECONDS", 0.1)
+    driver.add_name("Ethernet", "device-of-ethernet")
+    driver.set_default("scripted1", "192.0.2.9")
+    shared = hub.CaptureHub(live_options=LiveCaptureOptions(interface="Ethernet"))
+    shared.raw()
+    with shared:
+        time.sleep(0.6)
+        assert driver.route_lookups == 0 and shared.health.capture_restarts == 0
+
+
+def test_a_standalone_session_ends_when_the_default_route_moves(driver: Any,  # noqa: F811
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_rust_capture, "QUIET_RECHECK_SECONDS", 0.15)
+    live = LiveRawSession()
+    live.start()
+    driver.set_default("scripted1", None)
+    until(lambda: live.error is not None)
+    with pytest.raises(CaptureDriverError, match="default route moved"):
+        live.stop()

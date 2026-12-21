@@ -19,6 +19,7 @@ use pyo3::prelude::*;
 use crate::counters::Counters;
 use crate::driver::{Driver, Handle, Kind, OpenConfig, Read, StartError, Stats};
 use crate::parse::{self, PortSet};
+use crate::save::{CaptureFile, Saved};
 use crate::{FrameCore, Shared};
 
 // What scapy 2.7.0 sets when it opens the adapter.
@@ -41,9 +42,17 @@ struct Options {
     require_buffer: bool,
     max_records: usize,
     max_bytes: usize,
+    /// Where each packet read is saved, if anywhere.
+    save: Option<Arc<Saved>>,
+    /// How long an automatic adapter may be quiet before the default
+    /// route is looked up again; `None` never looks.
+    recheck: Option<Duration>,
 }
 
 struct Started {
+    /// The device that was opened, and whether the default route chose it.
+    device: String,
+    automatic: bool,
     interface: String,
     local_ip: Option<String>,
     filter: Option<String>,
@@ -106,6 +115,7 @@ fn filter_text(ports: &[u16], local_ip: Option<&str>) -> String {
 type Opened = (Box<dyn Handle>, Started, Option<LocalFilter>);
 
 fn open(driver: &dyn Driver, options: &Options) -> Result<Opened, StartError> {
+    let automatic = options.interface.is_none();
     let (device, interface, local_ip) = match &options.interface {
         Some(name) => (
             driver.resolve(name)?,
@@ -170,6 +180,8 @@ fn open(driver: &dyn Driver, options: &Options) -> Result<Opened, StartError> {
         })
     };
     let started = Started {
+        device,
+        automatic,
         interface,
         local_ip,
         filter,
@@ -197,6 +209,9 @@ fn capture(
         }
     };
     let link_type = info.link_type;
+    // Only an adapter the default route chose is looked up again.
+    let recheck = options.recheck.filter(|_| info.automatic);
+    let device = info.device.clone();
     // The counters are readable from the first moment.
     let first_stats = handle.stats();
     if let Ok(mut status) = state.status.lock() {
@@ -216,6 +231,7 @@ fn capture(
     let stopping = || state.stop.load(Ordering::Relaxed);
     let mut idle = false;
     let mut stats_read = Instant::now();
+    let mut quiet_since = Instant::now();
     let mut error = None;
     'capture: while !stopping() {
         // Room first: while the reader is behind, packets stay in the
@@ -254,6 +270,15 @@ fn capture(
                     continue;
                 }
                 state.packets.fetch_add(1, Ordering::Relaxed);
+                quiet_since = Instant::now();
+                if let Some(save) = &options.save {
+                    // Saved before it is read, so the file keeps what was
+                    // captured even when the readers have failed.
+                    if let Err(failure) = save.write(link_type, seconds, micros, data) {
+                        error = Some(format!("could not write the capture file: {failure}"));
+                        break;
+                    }
+                }
                 // The same arithmetic scapy uses for the packet's time.
                 let timestamp = seconds as f64 + micros as f64 / 1e6;
                 let Ok(mut inner) = shared.inner.lock() else {
@@ -287,6 +312,21 @@ fn capture(
                     idle = true;
                     if let Ok(mut inner) = shared.inner.lock() {
                         inner.idle = true;
+                    }
+                }
+                if recheck.is_some_and(|quiet| quiet_since.elapsed() >= quiet) {
+                    // Quiet for a while: the traffic may have moved to
+                    // another adapter. Reading the route sends nothing. A
+                    // lookup that fails changes nothing.
+                    quiet_since = Instant::now();
+                    if let Ok((now, _)) = driver.default_route() {
+                        if now != device {
+                            error = Some(format!(
+                                "the default route moved from {device} to {now} \
+                                 while the capture was quiet"
+                            ));
+                            break;
+                        }
                     }
                 }
             }
@@ -441,6 +481,8 @@ impl LiveCapture {
         max_records = 32768,
         max_bytes = 32 * 1024 * 1024,
         driver = None,
+        save = None,
+        recheck_seconds = None,
     ))]
     fn new(
         core: &FrameCore,
@@ -454,7 +496,14 @@ impl LiveCapture {
         max_records: usize,
         max_bytes: usize,
         driver: Option<&ScriptedDriver>,
+        save: Option<&CaptureFile>,
+        recheck_seconds: Option<f64>,
     ) -> PyResult<Self> {
+        if recheck_seconds.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
+            return Err(PyValueError::new_err(
+                "recheck_seconds must be positive or None",
+            ));
+        }
         if ports.is_empty() {
             return Err(PyValueError::new_err(
                 "at least one server port is required",
@@ -489,6 +538,8 @@ impl LiveCapture {
                 require_buffer,
                 max_records,
                 max_bytes,
+                save: save.map(|file| Arc::clone(&file.saved)),
+                recheck: recheck_seconds.map(Duration::from_secs_f64),
             })),
             thread: Mutex::new(None),
             started: AtomicBool::new(false),

@@ -18,7 +18,7 @@ from ._core import CaptureName, CoreName
 from ._frame_sources import iter_capture_file
 from ._hub import FrameHub, HubModule
 from ._observation_session import ObservationSession
-from ._rust_capture import RustPacketCapture, rust_capture_selected
+from ._rust_capture import RustCaptureFile, RustPacketCapture, rust_capture_selected
 
 # Readings one packet may release at once, e.g. when a held-back gap fills.
 MAX_PENDING_READINGS = 4096
@@ -176,8 +176,10 @@ class HubSession[R, S](ObservationSession[R, S]):
         self._hub = hub
         # The compiled capture feeds the frame core from its own thread;
         # chosen once, when the session is built.
-        self._captured = hub.captured = (rust_capture_selected() and hub.capture_core is not None
-                                         and save_pcap is None)
+        self._captured = hub.captured = rust_capture_selected() and hub.capture_core is not None
+        # The capture thread saves what it reads; the file is one for the
+        # whole session, across reopened captures.
+        self._capture_file: RustCaptureFile | None = None
         # Packets of earlier captures of this session, and of the one open now.
         self._captured_before = self._captured_seen = 0
         if manager is not None:
@@ -188,7 +190,7 @@ class HubSession[R, S](ObservationSession[R, S]):
                          live_options=live_options, capture_seconds=capture_seconds, save_pcap=save_pcap,
                          capture_factory=self._open_capture,
                          handler_factory=lambda manager: self._feed,
-                         writer_factory=lambda path: open_captured_packet_writer(path),
+                         writer_factory=self._open_writer,
                          # An owner of its own keeps its short idle wait on
                          # the Python capture, as before.
                          next_due=hub.next_deadline if manager is None or self._captured else None)
@@ -199,7 +201,14 @@ class HubSession[R, S](ObservationSession[R, S]):
         self._captured_before += self._captured_seen
         self._captured_seen = 0
         # The frame core in use now: a reopened capture feeds the new one.
-        return RustPacketCapture(capture_options=capture_options, core=self._hub.capture_core)
+        return RustPacketCapture(capture_options=capture_options, core=self._hub.capture_core,
+                                 save=self._capture_file)
+
+    def _open_writer(self, path: Path) -> Any:
+        if not self._captured:
+            return open_captured_packet_writer(path)
+        self._capture_file = RustCaptureFile(path)
+        return self._capture_file
 
     def _python_capture(self, **options: Any) -> Any:
         return LivePacketCapture(captured_bytes=True, **options)

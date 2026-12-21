@@ -12,6 +12,7 @@ mod framer;
 mod npcap;
 mod parse;
 mod reassembly;
+mod save;
 
 use std::net::Ipv4Addr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -941,6 +942,9 @@ mod _framecore {
     use super::capture::{
         capture_default_route, capture_driver_version, capture_resolve, LiveCapture, ScriptedDriver,
     };
+
+    #[pymodule_export]
+    use super::save::CaptureFile;
 
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
