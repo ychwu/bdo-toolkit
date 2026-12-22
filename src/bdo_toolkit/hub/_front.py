@@ -271,6 +271,12 @@ class CaptureHub:
     def _attach(self, feature: Feature, make: _Maker, uses_profile: bool, shared: bool) -> FeatureHandle[Any]:
         if not isinstance(shared, bool):
             raise TypeError("shared must be a boolean")
+        if self._hub.on_decode_thread:
+            # It could only take effect after the packet being decoded,
+            # and nothing could tell the caller whether it worked.
+            raise RuntimeError(
+                "a feature cannot be attached from a callback on the hub's decode thread; "
+                "attach it from another thread")
         handle: FeatureHandle[Any] = FeatureHandle(self, feature, make, uses_profile, shared)
 
         def attach() -> None:

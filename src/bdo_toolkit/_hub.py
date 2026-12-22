@@ -53,6 +53,11 @@ class HubModule:
     name = "module"
     # A module serves one attachment; set by the hub.
     used = False
+    # True for a module whose ``opcodes()`` can grow to every message
+    # because of a frame it received. A capture thread that runs ahead then
+    # delivers every message after such a frame until the hub has seen that
+    # the module did not ask, so "from the next packet on" stays exact.
+    widens = False
 
     def opcodes(self) -> frozenset[int] | None:
         """The opcodes to receive; ``None`` for every frame.
@@ -168,6 +173,13 @@ class FrameHub:
         self.captured = False
         # Called after everything one captured packet released was dispatched.
         self.after_packet: Callable[[], None] | None = None
+        # The core a compiled capture feeds and whether it widens delivery;
+        # the last packet dispatched while it did, until the core is told.
+        self._widening: tuple[Any, bool] = (None, False)
+        self._narrow: int | None = None
+        # While a batch of a widened core is dispatched: the opcodes that
+        # were wanted before its packet, or ``None`` for no limit.
+        self._owed: frozenset[int] | None = None
         # Whether the owner ticks the modules after every packet; a compiled
         # capture then ticks them wherever those packets moved the clock.
         self.packet_ticks = True
@@ -244,6 +256,8 @@ class FrameHub:
             slot.trigger_call.clear()
         self._source = open_frame_source(self.server_ports, live=self._live, idle_seconds=self._idle_seconds,
                                          generations=self._generations, frames=self.messages)
+        # The new core counts its packets from nothing.
+        self._narrow = None
         self._rebuild()
         for slot in self._slots:
             self._run(slot, slot.module.refresh_status)
@@ -251,10 +265,16 @@ class FrameHub:
     def close(self, error: BaseException | None) -> None:
         """The capture is over; tell every module still attached."""
         slots, self._slots = self._slots, ()
-        self._rebuild()
+        # The modules first: a core that has failed raises on every call,
+        # and each reader must still be closed.
         for slot in slots:
             slot.attached = False
             slot.call(slot.module.ended, error)
+        try:
+            self._rebuild()
+        except Exception:
+            if error is None:
+                raise
 
     def _rebuild(self) -> None:
         everything = tuple(slot for slot in self._slots if slot.opcodes is None)
@@ -271,6 +291,7 @@ class FrameHub:
         # delivers the widest window any module asked for, and each module
         # is given its own.
         self._source.set_wanted(None if everything else wanted)
+        self._sync_widening()
         widest: dict[int, int] = {}
         for slot in self._windowed:
             for opcode, count in slot.windows.items():
@@ -289,11 +310,29 @@ class FrameHub:
         use, or ``None`` on the Python core. A new one after ``restart``."""
         return getattr(self._source, "capture_core", None)
 
+    def _sync_widening(self) -> None:
+        core = self.capture_core
+        if not self.captured or core is None:
+            return
+        widening = any(slot.module.widens for slot in self._slots)
+        if (core, widening) != self._widening:
+            core.set_widening(widening)
+            self._widening = (core, widening)
+
     def take(self, timeout: float, guard: Any = None) -> bool:
         """Wait up to ``timeout`` seconds for what a compiled capture framed
         and dispatch it. True when the time passed and the wire was quiet.
         ``guard`` is a lock to hold while dispatching, not while waiting."""
-        batches, quiet = self.capture_core.take(timeout)
+        core = self.capture_core
+        self._sync_widening()
+        if self._narrow is not None:
+            # Everything up to that packet is dispatched and ticked. Unless
+            # a widening module wants every message now, the core may go
+            # back to what is wanted; a later packet that widened keeps it.
+            if not any(slot.module.widens and slot.opcodes is None for slot in self._slots):
+                core.narrow(self._narrow)
+            self._narrow = None
+        batches, quiet = core.take(timeout)
         if batches:
             if guard is None:
                 self._dispatch_batches(batches)
@@ -312,7 +351,10 @@ class FrameHub:
         """Each batch is one call the capture thread made on the core: a
         packet, or the service that packet's own time made due."""
         after, first = self.after_packet, True
-        for timestamp, service, clock, frames, records, rejected in batches:
+        widening = self._widening[1]
+        if widening and batches:
+            self._narrow = batches[-1][6]
+        for timestamp, service, clock, frames, records, rejected, _ in batches:
             if after is not None and not service and not first:
                 after()
             first = False
@@ -328,10 +370,18 @@ class FrameHub:
                     self.tick()
             if timestamp > self.observed_at:
                 self.observed_at = timestamp
-            if rejected is None:
-                self._dispatch(records)
-            else:
-                self._dispatch(records, rejected[0], rejected[1])
+            if widening:
+                # A widened core delivers more than was wanted when it
+                # framed this packet. What the modules wanted before the
+                # packet decides, as it does when a packet is fed.
+                self._owed = None if self._everything else frozenset(self._by_opcode)
+            try:
+                if rejected is None:
+                    self._dispatch(records)
+                else:
+                    self._dispatch(records, rejected[0], rejected[1])
+            finally:
+                self._owed = None
         if after is not None and batches:
             after()
 
@@ -428,11 +478,14 @@ class FrameHub:
         source, flows = self._source, self._flows
         self._call += 1
         frame_type = source.frame
+        owed = self._owed
         for record in records:
             kind = type(record)
             if kind is frame_type:
                 self.messages = record.frames_seen
                 targets = self._by_opcode.get(record.opcode, self._everything)
+                if owed is not None and record.opcode not in owed:
+                    targets = ()
                 if self._windowed:
                     targets = self._with_windows(record, targets)
                 if targets:

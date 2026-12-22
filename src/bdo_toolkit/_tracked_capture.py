@@ -234,6 +234,9 @@ class HubSession[R, S](ObservationSession[R, S]):
             return
         before = self._captured_seen
         quiet = self._hub.take(wait)
+        saved = self._capture_file
+        if saved is not None and saved.stopped_because is not None:
+            self._saving_stopped(saved.stopped_because)
         packets = self._captured_packets()
         if self._captured_seen != before:
             # What every packet used to bring: the count, the clock, a tick.
@@ -244,6 +247,11 @@ class HubSession[R, S](ObservationSession[R, S]):
                 self._accepted = self._processed = packets
         if quiet:
             self._idle(time.time())
+
+    def _saving_stopped(self, reason: str) -> None:
+        """The capture thread could not go on writing the capture file. A
+        session that was asked to save ends with the reason."""
+        raise OSError(reason)
 
     def _take_rest(self) -> None:
         """After the capture stopped: dispatch what it framed before that."""

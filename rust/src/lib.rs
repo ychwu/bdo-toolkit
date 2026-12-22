@@ -110,6 +110,8 @@ pub(crate) struct Mark {
     frames: u64,
     /// The packet itself, when the core rejected it.
     rejected: Option<(u32, Vec<u8>)>,
+    /// How many packets the capture had fed, this one included.
+    packet: u64,
 }
 
 /// The core and what a capture thread shares with the thread that reads it.
@@ -136,6 +138,11 @@ pub(crate) struct Inner {
     pub(crate) woken: bool,
     /// The reader holds the capture thread off the core.
     pub(crate) held: bool,
+    /// Whether a delivered frame widens delivery to every message, whether
+    /// it is widened now, and the packet that last widened it.
+    widening: bool,
+    widened: bool,
+    widened_at: u64,
     manager: FlowManager,
     ports: PortSet,
     wanted: OpcodeSet,
@@ -163,7 +170,17 @@ impl Inner {
         let clock = self.latest_segment;
         let frames = counters.get(C::frames);
         let first = self.out.records.len();
+        let packet = self.fed + 1;
+        self.out.owed = false;
         self.feed_one(link_type, timestamp, data, counters);
+        if self.widening && self.out.owed {
+            // A module was handed a frame and may ask for every message
+            // because of it, from the next packet on. It cannot say so in
+            // time while this thread is ahead of it, so every message is
+            // delivered until the reader says it did not ask.
+            self.widened = true;
+            self.widened_at = packet;
+        }
         if self.out.records.len() > first {
             let rejected = match self.out.records.last() {
                 Some(Record::Rejected { .. }) => {
@@ -179,6 +196,7 @@ impl Inner {
                 clock,
                 frames,
                 rejected,
+                packet,
             });
         }
         if self.service_clock
@@ -187,14 +205,14 @@ impl Inner {
                 .next_deadline()
                 .is_some_and(|due| due <= timestamp)
         {
-            self.service_mark(timestamp, counters);
+            self.service_mark(timestamp, counters, packet);
         }
         self.update_gauges(counters);
         self.fed += 1;
         self.idle = false;
     }
 
-    fn service_mark(&mut self, now: f64, counters: &Counters) {
+    fn service_mark(&mut self, now: f64, counters: &Counters, packet: u64) {
         let first = self.out.records.len();
         let clock = self.latest_segment;
         let frames = counters.get(C::frames);
@@ -202,6 +220,7 @@ impl Inner {
         let mut env = Env {
             out: &mut self.out,
             wanted: &self.wanted,
+            wide: self.widened,
             windows: &self.windows,
             call: self.calls,
             hints: &self.hints,
@@ -216,6 +235,7 @@ impl Inner {
                 clock,
                 frames,
                 rejected: None,
+                packet,
             });
         }
     }
@@ -256,6 +276,7 @@ impl Inner {
                 let mut env = Env {
                     out: &mut self.out,
                     wanted: &self.wanted,
+                    wide: self.widened,
                     windows: &self.windows,
                     call: self.calls,
                     hints: &self.hints,
@@ -302,7 +323,7 @@ fn records_to_python<'py>(py: Python<'py>, out: Output) -> PyResult<Bound<'py, P
     Ok(list)
 }
 
-/// `[(timestamp, service, clock, frames, records, rejected), ...]`, one entry
+/// `[(timestamp, service, clock, frames, records, rejected, packet), ...]`, one entry
 /// for each call of the capture thread, in order.
 fn batches_to_python<'py>(
     py: Python<'py>,
@@ -331,6 +352,7 @@ fn batches_to_python<'py>(
             mark.frames,
             list,
             rejected,
+            mark.packet,
         ))?;
     }
     Ok(batches)
@@ -476,6 +498,8 @@ impl FrameCore {
             Err(payload) => {
                 inner.failed = true;
                 inner.out = Output::default();
+                // A reader waiting in `take` learns of it at once.
+                self.shared.ready.notify_all();
                 let detail = payload
                     .downcast_ref::<&str>()
                     .map(|text| text.to_string())
@@ -596,6 +620,9 @@ impl FrameCore {
                     capturing: false,
                     woken: false,
                     held: false,
+                    widening: false,
+                    widened: false,
+                    widened_at: 0,
                     manager: FlowManager::new(limits, first_generation),
                     ports: PortSet::new(&ports),
                     wanted: OpcodeSet::none(),
@@ -621,6 +648,31 @@ impl FrameCore {
             None => OpcodeSet::everything(),
         };
         self.run(|inner, _| inner.wanted = wanted)
+    }
+
+    /// For a capture thread that runs ahead of its reader. While on, a
+    /// packet that delivers a frame some module wanted makes the core
+    /// deliver every message from the next packet on, until `narrow`: a
+    /// module that asks for everything because of that frame then misses
+    /// nothing, however far ahead the capture is. Never changes framing.
+    fn set_widening(&self, on: bool) -> PyResult<()> {
+        self.run(|inner, _| {
+            inner.widening = on;
+            if !on {
+                inner.widened = false;
+            }
+        })
+    }
+
+    /// The reader has dispatched everything up to `packet` and no module
+    /// asked for every message: stop widening, unless a later packet
+    /// widened again.
+    fn narrow(&self, packet: u64) -> PyResult<()> {
+        self.run(|inner, _| {
+            if inner.widened && inner.widened_at <= packet {
+                inner.widened = false;
+            }
+        })
     }
 
     /// Replace the delivery windows: `(opcode, count)` pairs. After a frame
@@ -709,6 +761,7 @@ impl FrameCore {
             let mut env = Env {
                 out: &mut inner.out,
                 wanted: &inner.wanted,
+                wide: inner.widened,
                 windows: &inner.windows,
                 call: inner.calls,
                 hints: &inner.hints,
@@ -733,6 +786,7 @@ impl FrameCore {
             let mut env = Env {
                 out: &mut inner.out,
                 wanted: &inner.wanted,
+                wide: inner.widened,
                 windows: &inner.windows,
                 call: inner.calls,
                 hints: &inner.hints,
@@ -784,7 +838,8 @@ impl FrameCore {
     /// `service`, with what a capture left waiting before it, as batches.
     fn service_batches<'py>(&self, py: Python<'py>, now: f64) -> PyResult<Bound<'py, PyList>> {
         let (out, marks) = self.run(|inner, counters| {
-            inner.service_mark(now, counters);
+            let packet = inner.fed;
+            inner.service_mark(now, counters, packet);
             inner.update_gauges(counters);
             inner.take_batches()
         })?;
@@ -802,6 +857,7 @@ impl FrameCore {
             let mut env = Env {
                 out: &mut inner.out,
                 wanted: &inner.wanted,
+                wide: inner.widened,
                 windows: &inner.windows,
                 call: inner.calls,
                 hints: &inner.hints,
@@ -816,6 +872,7 @@ impl FrameCore {
                 clock,
                 frames,
                 rejected: None,
+                packet: inner.fed,
             });
             inner.update_gauges(counters);
             inner.take_batches()
@@ -824,11 +881,13 @@ impl FrameCore {
         batches_to_python(py, out, marks)
     }
 
-    /// Make a waiting or the next `take` return at once.
-    fn wake(&self) -> PyResult<()> {
-        self.run(|inner, _| inner.woken = true)?;
+    /// Make a waiting or the next `take` return at once. Never fails: a
+    /// session that is stopping calls it on a core that has failed too.
+    fn wake(&self) {
+        if let Ok(mut inner) = self.shared.inner.lock() {
+            inner.woken = true;
+        }
         self.shared.ready.notify_all();
-        Ok(())
     }
 
     /// Keep a capture thread off the core until `release`: what it has fed
@@ -838,10 +897,12 @@ impl FrameCore {
         self.run(|inner, _| inner.held = true)
     }
 
-    fn release(&self) -> PyResult<()> {
-        self.run(|inner, _| inner.held = false)?;
+    /// Never fails: it must undo `hold` on a core that failed meanwhile.
+    fn release(&self) {
+        if let Ok(mut inner) = self.shared.inner.lock() {
+            inner.held = false;
+        }
         self.shared.space.notify_all();
-        Ok(())
     }
 
     /// `(frames, clock)`: frames found so far, wanted or not, and the latest

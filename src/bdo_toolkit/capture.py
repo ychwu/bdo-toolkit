@@ -181,6 +181,8 @@ class _ItemModule(HubModule):
     """The item decoder as a hub module; ``_EventCollector`` does the work."""
 
     name = "items"
+    # Origin asks for every message while it holds an operation open.
+    widens = True
 
     def __init__(self, collector: _EventCollector) -> None:
         self._collector = collector

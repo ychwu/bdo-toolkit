@@ -275,17 +275,27 @@ fn capture(
                     .as_ref()
                     .is_some_and(|filter| !filter.accepts(link_type, data))
                 {
+                    // Not ours, but the driver's counters are still read
+                    // on time: drops must show on a busy adapter too.
+                    if stats_read.elapsed() >= STATS_EVERY {
+                        stats_read = Instant::now();
+                        let stats = handle.stats();
+                        if let Ok(mut status) = state.status.lock() {
+                            status.stats = stats;
+                            if stats.is_some() {
+                                status.last_stats = stats;
+                            }
+                        }
+                    }
                     continue;
                 }
                 state.packets.fetch_add(1, Ordering::Relaxed);
                 quiet_since = Instant::now();
                 if let Some(save) = &options.save {
                     // Saved before it is read, so the file keeps what was
-                    // captured even when the readers have failed.
-                    if let Err(failure) = save.write(link_type, seconds, micros, data) {
-                        error = Some(format!("could not write the capture file: {failure}"));
-                        break;
-                    }
+                    // captured even when the readers have failed. A write
+                    // that fails ends saving, not the capture.
+                    save.write(link_type, seconds, micros, data);
                 }
                 // The same arithmetic scapy uses for the packet's time.
                 let timestamp = seconds as f64 + micros as f64 / 1e6;

@@ -53,6 +53,9 @@ class _SavedCapture:
                 self._writer.write(packet)
             except LinkTypeChanged as exc:
                 self._stopped_because = f"saving stopped: {exc}"
+            except OSError as exc:
+                # A full disk ends saving, not the hub.
+                self._stopped_because = f"saving stopped: could not write the capture file: {exc}"
 
     def close(self) -> None:
         self._writer.close()
@@ -333,12 +336,21 @@ class CaptureHub(HubSession[None, None]):
             return
         # A compiled capture is held off the core meanwhile, so that what a
         # command changes applies from exactly the next packet on.
-        self._hub.hold_capture()
+        failure: BaseException | None = None
+        try:
+            self._hub.hold_capture()
+        except BaseException as exc:
+            # The core has failed. Every waiting caller still gets its
+            # answer; the failure ends the hub.
+            failure = exc
         try:
             while self._commands:
                 self._commands.popleft().run()
         finally:
-            self._hub.release_capture()
+            if failure is None:
+                self._hub.release_capture()
+        if failure is not None:
+            raise failure
 
     # Decode thread --------------------------------------------------------
 
@@ -349,11 +361,26 @@ class CaptureHub(HubSession[None, None]):
             super()._run()
         finally:
             with self._commands_lock:
-                self._between_packets()
-                self._hub.close(self.error)
+                try:
+                    self._between_packets()
+                except BaseException as exc:
+                    self._record_error(exc)
+                try:
+                    self._hub.close(self.error)
+                except BaseException as exc:
+                    self._record_error(exc)
                 self._decoding, self._ended = False, True
                 for told in self.on_end:
                     told(self.error)
+
+    def _saving_stopped(self, reason: str) -> None:
+        # The hub goes on; ``saving_stopped`` in its health has the reason.
+        return None
+
+    @property
+    def on_decode_thread(self) -> bool:
+        """Whether the caller is the decode thread, inside a packet."""
+        return current_thread() is self._worker
 
     def _tell_losses(self, losses: int) -> None:
         if losses > self._losses_told:

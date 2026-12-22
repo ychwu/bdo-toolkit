@@ -28,6 +28,8 @@ struct State {
     output: Option<Output>,
     link_type: Option<u32>,
     stopped_because: Option<String>,
+    /// Makes the next write fail; for tests.
+    fail_next: bool,
 }
 
 /// Shared by the capture thread, which writes, and Python, which closes.
@@ -113,11 +115,30 @@ impl Saved {
     }
 
     /// One packet from the capture thread. A link type other than the one
-    /// the file began with ends saving, not the capture.
-    pub fn write(&self, link_type: u32, seconds: i64, micros: i64, data: &[u8]) -> io::Result<()> {
+    /// the file began with, or a write that fails (a full disk), ends
+    /// saving and never the capture: the reason is kept for the owner.
+    pub fn write(&self, link_type: u32, seconds: i64, micros: i64, data: &[u8]) {
         let mut state = self.lock();
         if state.stopped_because.is_some() {
-            return Ok(());
+            return;
+        }
+        if let Err(failure) = Self::write_one(&mut state, link_type, seconds, micros, data) {
+            state.stopped_because = Some(format!(
+                "saving stopped: could not write the capture file: {failure}"
+            ));
+        }
+    }
+
+    fn write_one(
+        state: &mut State,
+        link_type: u32,
+        seconds: i64,
+        micros: i64,
+        data: &[u8],
+    ) -> io::Result<()> {
+        if state.fail_next {
+            state.fail_next = false;
+            return Err(io::Error::other("requested test failure"));
         }
         match state.link_type {
             None => {
@@ -197,6 +218,7 @@ impl CaptureFile {
                     output: Some(output),
                     link_type: None,
                     stopped_because: None,
+                    fail_next: false,
                 }),
             }),
         })
@@ -211,6 +233,10 @@ impl CaptureFile {
     #[getter]
     fn closed(&self) -> bool {
         self.saved.lock().output.is_none()
+    }
+
+    fn _fail_for_test(&self) {
+        self.saved.lock().fail_next = true;
     }
 
     /// Finish the file. Call it once the capture that writes it has ended.

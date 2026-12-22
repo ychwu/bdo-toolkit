@@ -45,6 +45,9 @@ class SharedItemModule(SharedModule[BDOEvent]):
     resumes.
     """
 
+    # Origin asks for every message while it holds an operation open.
+    widens = True
+
     def __init__(
         self,
         opcode_profile: str | Path | OpcodeProfile,

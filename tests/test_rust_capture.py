@@ -485,3 +485,80 @@ def test_adapter_names_and_the_default_route_agree_with_scapy() -> None:
                 assert _framecore.capture_resolve(name) == expected, name
     with pytest.raises(ValueError, match="not found"):
         _framecore.capture_resolve("no adapter has this name")
+
+
+# A module that changes what it wants while the capture is ahead -----------------
+
+
+OPEN, CLOSE, OWN = 0x0101, 0x0102, 0x0103
+
+
+class Watcher:
+    """Wants three opcodes, and every message between an OPEN and a CLOSE:
+    what the item path does while origin holds an operation."""
+
+    def __new__(cls) -> Any:
+        from bdo_toolkit._hub import HubModule
+
+        class Module(HubModule):
+            name = "watcher"
+            widens = True
+
+            def __init__(self) -> None:
+                self.everything = False
+                self.seen: list[int] = []
+
+            def opcodes(self) -> frozenset[int] | None:
+                return None if self.everything else frozenset({OPEN, CLOSE, OWN})
+
+            def attached(self, hub: Any, flows: Any) -> None:
+                self.hub = hub
+
+            def on_frame(self, frame: Any) -> None:
+                self.seen.append(frame.opcode)
+                if frame.opcode in (OPEN, CLOSE):
+                    self.everything = frame.opcode == OPEN
+                    self.hub.refresh(self)
+
+        return Module()
+
+
+def watched_packets(seed: int) -> list[CapturedPacket]:
+    """Operations that open and close among messages nobody else wants,
+    several messages to a packet, some packets apart and some adjacent."""
+    chance = random.Random(seed)
+    wire = Wire()
+    packets = [wire.flag(SYN)]
+    for _ in range(400):
+        messages = [frame(chance.choice([OPEN, CLOSE, OWN, 0x0200, 0x0201, 0x0202, 0x0203]), chance.randint(5, 40))
+                    for _ in range(chance.randint(1, 4))]
+        packets.append(wire.send(b"".join(messages)))
+    return packets
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_module_that_asks_for_everything_misses_nothing_while_the_capture_is_ahead(
+        driver: Any, seed: int) -> None:
+    from bdo_toolkit._hub import FrameHub
+
+    packets = watched_packets(seed)
+    reference, expected = FrameHub(PORTS, live=True), Watcher()
+    reference.attach(expected)
+    for item in packets:
+        reference.feed(item.link_type, item.timestamp, item.data)
+    assert OPEN in expected.seen and 0x0200 in expected.seen and len(set(expected.seen)) == 7
+
+    hub, module = FrameHub(PORTS, live=True), Watcher()
+    hub.captured = True
+    hub.attach(module)
+    capture = capture_on(hub.capture_core)
+    capture.start()
+    play(driver, *packets)
+    # The capture frames every packet before the first one is dispatched.
+    until(lambda: capture.packets == len(packets))
+    deadline = time.monotonic() + 10
+    while len(module.seen) < len(expected.seen) and time.monotonic() < deadline:
+        hub.take(0.05)
+    hub.take(0.05)
+    capture.stop()
+    assert module.seen == expected.seen

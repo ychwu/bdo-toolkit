@@ -670,3 +670,159 @@ def test_a_standalone_session_ends_when_its_automatic_address_changes(driver: An
     until(lambda: live.error is not None)
     with pytest.raises(CaptureDriverError, match="local address of scripted0 changed from 192.0.2.2 to 192.0.2.9"):
         live.stop()
+
+
+# Failures that must not leave anything waiting ----------------------------------
+
+
+@pytest.mark.parametrize("capture", ["rust", "python"])
+def test_a_failed_core_closes_every_handle(driver: Any, profile: Any, capture: str,  # noqa: F811
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    from bdo_toolkit import _framecore
+
+    made: list[HubCapture] = []
+    if capture == "python":
+        monkeypatch.setattr(_rust_capture, "_scripted_driver", None)
+        monkeypatch.setattr(live_module, "LivePacketCapture",
+                            lambda **options: made.append(HubCapture(**options)) or made[-1])
+    shared = hub.CaptureHub(profile=profile)
+    raw, xp_handle = shared.raw(), shared.xp()
+    together = shared.agris(expected_maximum_points=100_000, shared=True)
+    shared.start()
+    with pytest.raises(_framecore.CoreError):
+        shared._hub.frames.capture_core._fail_for_test()  # type: ignore[attr-defined]
+    if made:
+        made[0].callback(Wire().flag(SYN))
+    began = time.monotonic()
+    for handle in (raw, xp_handle):
+        with pytest.raises(_framecore.CoreError):
+            handle.poll(6)
+        with pytest.raises(_framecore.CoreError):
+            handle.poll()
+        assert handle.closed
+    with pytest.raises(_framecore.CoreError):
+        shared.poll(6)
+    assert together.closed and time.monotonic() - began < 3
+    assert shared.state == "stopped" and isinstance(shared.error, _framecore.CoreError)
+    with pytest.raises(RuntimeError, match="stopped"):
+        shared.raw()
+    with pytest.raises(_framecore.CoreError):
+        shared.stop()
+
+
+def test_a_capture_file_that_cannot_be_written_stops_saving_not_the_hub(driver: Any, profile: Any,  # noqa: F811
+                                                                        tmp_path: Any) -> None:
+    from bdo_toolkit.raw import replay_raw
+
+    saved = tmp_path / "full.pcap"
+    shared = hub.CaptureHub(profile=profile, save_pcap=saved)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        play(driver, wire.flag(SYN), wire.send(xp(100)))
+        read(xp_handle, 1)
+        shared._hub._capture_file.file._fail_for_test()  # type: ignore[attr-defined,union-attr]
+        play(driver, wire.send(xp(120)), wire.send(xp(150)))
+        assert [row.current_xp for row in read(xp_handle, 2)] == [120, 150]
+        until(lambda: shared.health.saving_stopped is not None)
+        assert "could not write the capture file" in (shared.health.saving_stopped or "")
+        time.sleep(0.3)
+        assert shared.health.capture_restarts == 0 and shared.state == "capturing"
+        assert shared.capture_error is None and len(driver.opened) == 1
+    assert shared.error is None
+    # What was written before the failure is a readable file.
+    with replay_raw(saved) as replayed:
+        assert len(list(replayed)) == 1
+
+
+def test_the_python_capture_also_stops_saving_when_a_write_fails(profile: Any, tmp_path: Any,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[HubCapture] = []
+    monkeypatch.setattr(live_module, "LivePacketCapture",
+                        lambda **options: made.append(HubCapture(**options)) or made[-1])
+    shared = hub.CaptureHub(profile=profile, save_pcap=tmp_path / "full.pcap")
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        made[0].callback(wire.flag(SYN))
+        made[0].callback(wire.send(xp(100)))
+        read(xp_handle, 1)
+
+        def full(packet: Any) -> None:
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(shared._hub._saved._writer, "write", full)  # type: ignore[union-attr]
+        made[0].callback(wire.send(xp(120)))
+        assert read(xp_handle, 1)[0].current_xp == 120
+        assert "No space left" in (shared.health.saving_stopped or "")
+        assert shared.state == "capturing" and shared.health.capture_restarts == 0
+
+
+def test_a_standalone_session_ends_when_its_capture_file_cannot_be_written(driver: Any,  # noqa: F811
+                                                                           tmp_path: Any) -> None:
+    live = LiveRawSession(save_pcap=tmp_path / "full.pcap")
+    live.start()
+    wire = Wire()
+    live._capture_file.file._fail_for_test()  # type: ignore[union-attr]
+    play(driver, wire.flag(SYN), wire.send(raw_frame(0x1111, 20)))
+    until(lambda: live.error is not None)
+    with pytest.raises(OSError, match="could not write the capture file"):
+        live.stop()
+
+
+def test_the_counters_are_read_while_only_other_traffic_arrives(driver: Any) -> None:  # noqa: F811
+    from bdo_toolkit import _framecore
+    from test_frame_core import new_core
+
+    core = new_core(server_ports=(8889,), clock="service")
+    capture = _framecore.LiveCapture(core, ports=[8889], use_bpf=False, driver=driver)
+    capture.start(5.0)
+    wire = Wire()
+    from test_hub import GAME
+
+    elsewhere = replace(GAME, source_port=443)
+    stop = threading.Event()
+
+    def flood() -> None:
+        # Never a pause long enough for the read to time out.
+        while not stop.is_set():
+            if driver.pending < 200:
+                play(driver, *[wire.send(raw_frame(0x1111, 20), elsewhere) for _ in range(200)])
+
+    sender = threading.Thread(target=flood)
+    sender.start()
+    try:
+        time.sleep(0.3)
+        driver.set_stats((500, 7, 0))
+        until(lambda: capture.stats() == (500, 7, 0), seconds=3)
+        assert capture.packets == 0
+    finally:
+        stop.set()
+        sender.join()
+        capture.stop(5.0)
+
+
+def test_a_feature_cannot_be_attached_from_a_callback_on_the_decode_thread(driver: Any,  # noqa: F811
+                                                                           profile: Any) -> None:
+    raised: list[BaseException] = []
+    threads: list[Any] = []
+    shared = hub.CaptureHub(profile=profile)
+    raw = shared.raw()
+
+    def callback() -> None:
+        # What a caller's item callback would do, on the hub's own thread.
+        threads.append(threading.current_thread())
+        try:
+            shared.xp()
+        except BaseException as exc:
+            raised.append(exc)
+
+    with shared:
+        shared._hub.between_packets(callback)  # type: ignore[attr-defined]
+        assert threads and threads[0] is not threading.current_thread()
+        assert len(raised) == 1 and isinstance(raised[0], RuntimeError)
+        assert "decode thread" in str(raised[0]) and "another thread" in str(raised[0])
+        # Nothing was half attached, and the hub goes on.
+        assert shared._handles == [raw]  # type: ignore[attr-defined]
+        late = shared.xp()
+        assert late.status.state != "failed" and shared.state == "capturing"

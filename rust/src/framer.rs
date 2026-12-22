@@ -184,12 +184,18 @@ pub enum Record {
 pub struct Output {
     pub records: Vec<Record>,
     pub arena: Vec<u8>,
+    /// A frame was delivered because a module wanted it or a window
+    /// covered it, not merely because delivery was widened.
+    pub owed: bool,
 }
 
 /// Everything a flow needs while it processes one call.
 pub struct Env<'a> {
     pub out: &'a mut Output,
     pub wanted: &'a OpcodeSet,
+    /// Deliver every frame for now, whatever is wanted; see
+    /// `FrameCore::set_widening`.
+    pub wide: bool,
     pub windows: &'a Windows,
     /// Which call this is; never zero.
     pub call: u64,
@@ -539,7 +545,11 @@ impl Framer {
                 delivery.window_left = after;
             }
         }
-        if inside || env.wanted.all || env.wanted.contains(opcode) {
+        let owed = inside || env.wanted.all || env.wanted.contains(opcode);
+        if owed {
+            env.out.owed = true;
+        }
+        if owed || env.wide {
             env.counters.inc(C::frames_delivered);
             let start = env.out.arena.len();
             env.out.arena.extend_from_slice(message);
