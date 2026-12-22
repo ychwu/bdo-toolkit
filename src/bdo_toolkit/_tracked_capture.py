@@ -1,6 +1,6 @@
 """Standalone replays and live sessions: one feature module on a hub of its own.
 
-Raw, XP and Agris share this plumbing. Nothing is isolated here: whatever the
+Raw, XP, Agris and Grind share this plumbing. Nothing is isolated here: whatever the
 module raises ends the replay or session, and every loss fails closed.
 """
 import time

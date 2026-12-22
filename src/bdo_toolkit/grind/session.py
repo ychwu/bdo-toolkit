@@ -2,9 +2,6 @@
 from pathlib import Path
 
 from .._capture_options import LiveCaptureOptions
-from typing import Any
-
-from .._capture_runtime import LivePacketCapture
 from .._captured_packets import CapturedPacket
 from .._tracked_capture import HubSession
 from ..profiles import OpcodeProfile
@@ -36,9 +33,6 @@ class GrindSession(HubSession[GrindEvent, GrindStatus]):
         super().__init__(label="Grind", hub=pipeline.hub, snapshot=pipeline.snapshot,
             live_options=options, capture_seconds=capture_seconds, save_pcap=save_pcap,
             manager=pipeline, after_packet=pipeline.after_packet)
-
-    def _python_capture(self, **options: Any) -> Any:
-        return LivePacketCapture(captured_bytes=True, **options)
 
     def _feed(self, packet: object) -> None:
         assert isinstance(packet, CapturedPacket)

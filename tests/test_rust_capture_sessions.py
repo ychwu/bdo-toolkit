@@ -314,8 +314,6 @@ def grind_rows(owner: Any) -> list[Any]:
 def test_grind_reads_the_same_from_either_capture(driver: Any, tmp_path: Any,  # noqa: F811
                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     import test_grind
-    from bdo_toolkit.grind import session as grind_module
-
     grind_profile = test_grind.profile.__wrapped__(tmp_path)
     sent = grind_packets()
     owner = test_grind.session(grind_profile)
@@ -330,7 +328,7 @@ def test_grind_reads_the_same_from_either_capture(driver: Any, tmp_path: Any,  #
 
     made: list[HubCapture] = []
     monkeypatch.setattr(_rust_capture, "_scripted_driver", None)
-    monkeypatch.setattr(grind_module, "LivePacketCapture",
+    monkeypatch.setattr(live_module, "LivePacketCapture",
                         lambda **options: made.append(HubCapture(**options)) or made[-1])
     owner = test_grind.session(grind_profile)
     with owner:

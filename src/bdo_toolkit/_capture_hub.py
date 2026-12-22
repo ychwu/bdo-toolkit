@@ -1,7 +1,9 @@
 """One live capture shared by several feature modules (private).
 
-``CaptureHub`` owns the adapter, the packet queue and the decode thread of a
-``FrameHub`` in its isolating mode. A loss does not end it: the modules are
+``CaptureHub`` owns the capture and the decode thread of a ``FrameHub`` in
+its isolating mode. On the compiled capture the adapter is read by a thread
+of the core and the decode thread waits for what it framed; on the Python
+capture a packet queue stands between the two. A loss does not end it: the modules are
 told and recover by themselves, each read through its own ``ModuleReader``.
 """
 from __future__ import annotations

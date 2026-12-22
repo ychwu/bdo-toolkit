@@ -694,11 +694,6 @@ class _EventCollector:
             & {"storage_delta", "storage_record", "storage_snapshot"}
         )
 
-    def _inventory_snapshot_is_requested(self) -> bool:
-        if self.event_filter is None or self.event_filter.event_types is None:
-            return True
-        return "inventory_snapshot" in self.event_filter.event_types
-
     def preflight(self) -> None:
         """Emit profile-level compatibility diagnostics exactly once."""
 
@@ -910,7 +905,8 @@ def replay_pcap(
 class LiveCaptureSession:
     """Controllable live capture for applications and long-running services.
 
-    ``start()`` begins capture in Scapy's background thread.  Consume events
+    ``start()`` begins capture on a thread of its own: of the compiled core
+    where that is the active capture, otherwise Scapy's.  Consume events
     with the blocking ``events()`` iterator or the timeout-aware ``poll()``
     method, and call ``stop()`` from the UI/control thread to wake consumers,
     finish TCP reassembly, and finalize pending deposit-origin decisions.

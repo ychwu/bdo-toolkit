@@ -12,9 +12,9 @@ The environment variable ``BDO_TOOLKIT_CORE`` is read once, at selection:
 ``rust`` makes a missing extension an error. Unset or empty selects the
 compiled core when it is installed.
 
-The live sessions and replays of Raw, XP and Agris run on the selected core.
-Every other session uses the Python reassembler and framer whatever is
-selected.
+Every session and replay that frames messages runs on the selected core:
+Raw, XP, Agris, items, Grind, item state and the public hub. Solare and
+calibration use the Python reassembler and framer whatever is selected.
 
 Live capture follows the core. With the compiled core on Windows, the
 sessions that feed captured bytes to the frame hub read the capture driver

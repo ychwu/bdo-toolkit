@@ -40,11 +40,17 @@ class PacketCaptureOptions:
 class LiveCaptureOptions(PacketCaptureOptions):
     """Packet capture plus bounded packet/event buffering for live APIs.
 
-    Packets are handed off from the native capture callback to a decoder
-    worker through ``packet_queue_size``.  Decoded events are then buffered
-    for the application through ``event_queue_size``.  Keeping those two
-    bounds separate prevents a slow application callback from blocking the
-    native capture thread without making memory use unbounded.
+    On the Python capture, packets are handed off from the native capture
+    callback to a decoder worker through ``packet_queue_size``.  Decoded
+    events are then buffered for the application through
+    ``event_queue_size``.  Keeping those two bounds separate prevents a slow
+    application callback from blocking the native capture thread without
+    making memory use unbounded.
+
+    The compiled capture has no packet queue and ignores
+    ``packet_queue_size``: its own thread stops reading the driver while
+    32,768 results or 32 MiB wait for the decoder, and what the driver
+    cannot hold meanwhile shows in its drop counter.
     """
 
     event_queue_size: int = 1024

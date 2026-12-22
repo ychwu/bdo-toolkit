@@ -14,6 +14,7 @@ from bdo_toolkit.agris import _module as agris_module
 from bdo_toolkit.xp import _module as xp_module
 from bdo_toolkit.grind import GrindFeatureError, GrindSession
 from bdo_toolkit.grind import session as module
+from bdo_toolkit import _tracked_capture as tracked_module
 from bdo_toolkit.grind import _pipeline as pipeline_module
 from bdo_toolkit.grind._pipeline import GrindPipeline
 from bdo_toolkit.profiles import ProfileError
@@ -182,7 +183,7 @@ def fake(monkeypatch):
         capture = Capture(**kwargs)
         captures.append(capture)
         return capture
-    monkeypatch.setattr(module, "LivePacketCapture", factory)
+    monkeypatch.setattr(tracked_module, "LivePacketCapture", factory)
     return Capture, captures
 
 

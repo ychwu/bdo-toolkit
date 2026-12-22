@@ -356,7 +356,7 @@ impl FlowState {
                 // One restart may expose another gap; keep making bounded
                 // progress until the retained map is back within both limits.
                 while self.pending.exceeds(limits) {
-                    self.resume_after_gap("capacity", limits, env);
+                    self.resume_after_gap("capacity", env);
                 }
             } else if !limits.defer_gap_timeouts {
                 self.service_gaps(timestamp, limits, env);
@@ -433,7 +433,7 @@ impl FlowState {
                 .gap_started_at
                 .is_some_and(|started| now - started >= GAP_RESET_SECONDS)
         {
-            self.resume_after_gap("timeout", limits, env);
+            self.resume_after_gap("timeout", env);
         }
         self.start_fin_gap_timer_if_needed();
         if self.pending.is_empty()
@@ -510,7 +510,7 @@ impl FlowState {
         true
     }
 
-    fn resume_after_gap(&mut self, cause: &'static str, _limits: &Limits, env: &mut Env) {
+    fn resume_after_gap(&mut self, cause: &'static str, env: &mut Env) {
         let Some((sequence, segment)) = self.pending.pop_first() else {
             return;
         };
@@ -526,7 +526,7 @@ impl FlowState {
     fn finish(&mut self, limits: &Limits, env: &mut Env) {
         self.commit_unanchored(None, limits, env);
         while !self.pending.is_empty() {
-            self.resume_after_gap("drain", limits, env);
+            self.resume_after_gap("drain", env);
         }
         self.resume_after_fin_gap(env);
         // No more bytes will come: let the framer decide on what it holds.
@@ -554,7 +554,7 @@ impl FlowState {
             self.commit_unanchored(None, limits, env);
         } else {
             env.counters.inc(C::gap_capacity_total);
-            self.resume_after_gap("capacity", limits, env);
+            self.resume_after_gap("capacity", env);
         }
     }
 

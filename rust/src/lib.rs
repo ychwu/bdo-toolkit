@@ -703,18 +703,6 @@ impl FrameCore {
         self.run(|inner, _| inner.windows = Windows::new(counts))
     }
 
-    /// Replace the synchronisation hints: opcodes that count as already
-    /// seen on every connection. Consulted only while a stream is
-    /// unsynchronised, so this affects later synchronisation only.
-    #[pyo3(signature = (opcodes))]
-    fn set_sync_hints(&self, opcodes: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-        let hints = match opcodes {
-            Some(value) => OpcodeSet::from_opcodes(&opcode_list(value, "sync hint")?),
-            None => OpcodeSet::none(),
-        };
-        self.run(|inner, _| inner.hints = hints)
-    }
-
     /// Process one captured packet and return the records it released.
     fn feed<'py>(
         &self,
