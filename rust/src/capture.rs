@@ -155,7 +155,7 @@ fn open(driver: &dyn Driver, options: &Options) -> Result<Opened, StartError> {
         Ok(bytes) => (bytes, None),
         Err(error) if options.require_buffer => {
             return Err(StartError::new(
-                Kind::Other,
+                Kind::Buffer,
                 format!("failed to configure the enlarged Npcap capture buffer: {error}"),
             ))
         }
@@ -475,6 +475,8 @@ fn start_error(error: StartError) -> PyErr {
     match error.kind {
         Kind::NoAdapter => PyValueError::new_err(error.message),
         Kind::Permission => PyPermissionError::new_err(error.message),
+        // The type the Python capture raises for it.
+        Kind::Buffer => PyRuntimeError::new_err(error.message),
         Kind::NoDriver | Kind::Other => PyOSError::new_err(error.message),
     }
 }

@@ -34,6 +34,8 @@ pub enum Kind {
     NoDriver,
     NoAdapter,
     Permission,
+    /// A buffer the caller required could not be set.
+    Buffer,
     Other,
 }
 

@@ -361,8 +361,10 @@ def test_the_enlarged_buffer_is_best_effort_unless_required(driver: Any) -> None
     capture.stop()
     required = RustPacketCapture(capture_options=PacketCaptureOptions(ports=PORTS), core=service_core(),
                                  require_capture_buffer=True)
-    with pytest.raises(OSError, match="failed to configure the enlarged Npcap capture buffer"):
+    # The type the Python capture raises for it.
+    with pytest.raises(RuntimeError, match="failed to configure the enlarged Npcap capture buffer") as raised:
         required.start()
+    assert not isinstance(raised.value, OSError)
     until(lambda: driver.closed == 2)
 
 
