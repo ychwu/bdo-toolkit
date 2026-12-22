@@ -386,11 +386,17 @@ def test_only_the_listed_capture_functions_exist() -> None:
         assert name.startswith("pcap_") and not any(word in name for word in SENDING), name
     # The built extension names nothing else of the capture library.
     binary = Path(_framecore.__file__).read_bytes()
-    # (The linker may lay the names end to end.)
-    listed = b"(?:" + b"|".join(sorted((name.encode() for name in allowed), key=len, reverse=True)) + b")+"
-    for found in set(re.findall(rb"pcap_[a-z_]+", binary)):
-        assert re.fullmatch(listed, found), found
-    for word in (b"sendpacket", b"sendqueue", b"WinDivert", b"OpenProcess", b"ReadProcessMemory",
+    # The linker lays the names end to end with no separator, so whatever
+    # data follows the last one may look like more of a name: every place
+    # the prefix stands must begin with a listed name, and the names of
+    # the library's other ways in must be absent altogether.
+    names = [name.encode() for name in allowed]
+    for found in re.finditer(rb"pcap_", binary):
+        here = binary[found.start():found.start() + 32]
+        assert any(here.startswith(name) for name in names), here
+    for word in (b"sendpacket", b"sendqueue", b"pcap_inject", b"pcap_loop", b"pcap_dispatch",
+                 b"pcap_dump", b"pcap_open", b"pcap_fopen", b"pcap_setdirection", b"pcap_setmode",
+                 b"pcap_breakloop", b"pcap_next\x00", b"WinDivert", b"OpenProcess", b"ReadProcessMemory",
                  b"WriteProcessMemory"):
         assert word not in binary, word
     sources = REPOSITORY / "rust" / "src"
