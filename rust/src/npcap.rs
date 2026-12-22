@@ -23,7 +23,8 @@ const STATUS_NO_SUCH_DEVICE: c_int = -5;
 const STATUS_PERMISSION_DENIED: c_int = -8;
 const NETMASK_UNKNOWN: c_uint = 0xFFFF_FFFF;
 const AF_INET: u16 = 2;
-const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 #[repr(C)]
 struct PacketHeader {
@@ -231,13 +232,14 @@ fn api() -> Result<&'static Api, StartError> {
     };
     let path = library_path().map_err(missing)?;
     let name = wide(&path);
-    // SAFETY: a null-terminated full path. The flag makes Windows look for
-    // the library's own imports beside it and nowhere before that.
+    // SAFETY: a null-terminated full path. With these flags Windows looks
+    // for what the library imports in its own folder and the system folder
+    // only: never the current directory, the program's folder or PATH.
     let library = unsafe {
         LoadLibraryExW(
             name.as_ptr(),
             std::ptr::null_mut(),
-            LOAD_WITH_ALTERED_SEARCH_PATH,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     };
     if library.is_null() {
