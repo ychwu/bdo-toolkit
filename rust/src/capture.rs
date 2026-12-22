@@ -53,6 +53,8 @@ struct Started {
     /// The device that was opened, and whether the default route chose it.
     device: String,
     automatic: bool,
+    /// The address the filter names, when the automatic choice found it.
+    automatic_address: Option<String>,
     interface: String,
     local_ip: Option<String>,
     filter: Option<String>,
@@ -116,6 +118,7 @@ type Opened = (Box<dyn Handle>, Started, Option<LocalFilter>);
 
 fn open(driver: &dyn Driver, options: &Options) -> Result<Opened, StartError> {
     let automatic = options.interface.is_none();
+    let mut automatic_address = None;
     let (device, interface, local_ip) = match &options.interface {
         Some(name) => (
             driver.resolve(name)?,
@@ -124,11 +127,14 @@ fn open(driver: &dyn Driver, options: &Options) -> Result<Opened, StartError> {
         ),
         None => {
             let (device, address) = driver.default_route()?;
-            let local_ip =
-                options
-                    .local_ip
-                    .clone()
-                    .or(if options.auto_local_ip { address } else { None });
+            let local_ip = match &options.local_ip {
+                Some(given) => Some(given.clone()),
+                None if options.auto_local_ip => {
+                    automatic_address = address.clone();
+                    address
+                }
+                None => None,
+            };
             (device.clone(), device, local_ip)
         }
     };
@@ -182,6 +188,7 @@ fn open(driver: &dyn Driver, options: &Options) -> Result<Opened, StartError> {
     let started = Started {
         device,
         automatic,
+        automatic_address,
         interface,
         local_ip,
         filter,
@@ -212,6 +219,7 @@ fn capture(
     // Only an adapter the default route chose is looked up again.
     let recheck = options.recheck.filter(|_| info.automatic);
     let device = info.device.clone();
+    let automatic_address = info.automatic_address.clone();
     // The counters are readable from the first moment.
     let first_stats = handle.stats();
     if let Ok(mut status) = state.status.lock() {
@@ -327,6 +335,22 @@ fn capture(
                             ));
                             break;
                         }
+                        // The same adapter with another address: the
+                        // filter still names the old one and passes
+                        // nothing. An adapter with no address at the
+                        // moment is left alone, like a failed lookup.
+                        if let Some(old) = &automatic_address {
+                            if let Ok(addresses) = driver.addresses(&device) {
+                                if !addresses.is_empty() && !addresses.contains(old) {
+                                    error = Some(format!(
+                                        "the local address of {device} changed from {old} to {} \
+                                         while the capture was quiet",
+                                        addresses.join(", ")
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -413,6 +437,9 @@ impl Driver for NoDriver {
         Err(self.missing())
     }
     fn default_route(&self) -> Result<(String, Option<String>), StartError> {
+        Err(self.missing())
+    }
+    fn addresses(&self, _device: &str) -> Result<Vec<String>, StartError> {
         Err(self.missing())
     }
     fn open(&self, _device: &str, _config: &OpenConfig) -> Result<Box<dyn Handle>, StartError> {
@@ -700,6 +727,7 @@ enum Step {
 struct ScriptState {
     steps: VecDeque<Step>,
     default: Result<(String, Option<String>), StartError>,
+    addresses: Option<Result<Vec<String>, StartError>>,
     names: HashMap<String, String>,
     open_error: Option<StartError>,
     buffer_error: Option<String>,
@@ -804,6 +832,19 @@ impl Driver for ScriptDriver {
         state.default.clone()
     }
 
+    fn addresses(&self, device: &str) -> Result<Vec<String>, StartError> {
+        let state = self.script.lock();
+        if let Some(addresses) = &state.addresses {
+            return addresses.clone();
+        }
+        // Unless scripted otherwise: the default adapter's one address.
+        match &state.default {
+            Ok((name, address)) if name == device => Ok(address.iter().cloned().collect()),
+            Ok(_) => Ok(Vec::new()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
     fn open(&self, device: &str, config: &OpenConfig) -> Result<Box<dyn Handle>, StartError> {
         let mut state = self.script.lock();
         if let Some(error) = state.open_error.clone() {
@@ -867,6 +908,7 @@ impl ScriptedDriver {
                 state: Mutex::new(ScriptState {
                     steps: VecDeque::new(),
                     default: Ok((device.to_string(), local_ip)),
+                    addresses: None,
                     names: HashMap::new(),
                     open_error: None,
                     buffer_error: None,
@@ -910,6 +952,17 @@ impl ScriptedDriver {
     fn fail_default(&self, kind: &str, message: String) -> PyResult<()> {
         self.script.lock().default = Err(StartError::new(kind_named(kind)?, message));
         Ok(())
+    }
+
+    /// The addresses every adapter reports from now on; `None` goes back
+    /// to the default adapter's one address.
+    #[pyo3(signature = (addresses = None))]
+    fn set_addresses(&self, addresses: Option<Vec<String>>) {
+        self.script.lock().addresses = addresses.map(Ok);
+    }
+
+    fn fail_addresses(&self, message: String) {
+        self.script.lock().addresses = Some(Err(StartError::new(Kind::Other, message)));
     }
 
     /// An `interface=` name and the device it stands for.

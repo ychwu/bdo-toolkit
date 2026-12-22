@@ -613,3 +613,60 @@ def test_a_standalone_session_ends_when_the_default_route_moves(driver: Any,  # 
     until(lambda: live.error is not None)
     with pytest.raises(CaptureDriverError, match="default route moved"):
         live.stop()
+
+
+def test_a_new_address_on_the_same_adapter_reopens_the_hub(driver: Any, profile: Any,  # noqa: F811
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_rust_capture, "QUIET_RECHECK_SECONDS", 0.15)
+    monkeypatch.setattr(_capture_hub, "REOPEN_WAIT_SECONDS", (0.05, 0.05))
+    shared = hub.CaptureHub(profile=profile)
+    xp_handle = shared.xp()
+    wire = Wire()
+    with shared:
+        play(driver, wire.flag(SYN), wire.send(xp(100)))
+        read(xp_handle, 1)
+        # Kept while the old address is one of several, while the adapter
+        # has none for a moment, and while the lookup fails.
+        driver.set_addresses(["192.0.2.9", "192.0.2.2"])
+        before = driver.route_lookups
+        until(lambda: driver.route_lookups >= before + 2)
+        driver.set_addresses([])
+        until(lambda: driver.route_lookups >= before + 4)
+        driver.fail_addresses("the adapters could not be listed")
+        until(lambda: driver.route_lookups >= before + 6)
+        assert shared.health.capture_restarts == 0 and shared.state == "capturing"
+        driver.set_default("scripted0", "192.0.2.9")
+        driver.set_addresses(None)
+        notice = read(xp_handle, 1)[0]
+        assert isinstance(notice, ModuleInterrupted) and notice.cause == "capture_restarted"
+        assert "local address of scripted0 changed from 192.0.2.2 to 192.0.2.9" in notice.reason
+        until(lambda: shared.health.capture_restarts == 1 and shared.state == "capturing")
+        assert [opened[0] for opened in driver.opened] == ["scripted0", "scripted0"]
+        assert shared.endpoint is not None and shared.endpoint.local_ip == "192.0.2.9"
+        assert shared.endpoint.bpf_filter.endswith("dst host 192.0.2.9")
+        time.sleep(0.5)
+        assert shared.health.capture_restarts == 1, "the address it now has is kept"
+
+
+@pytest.mark.parametrize("options", [{"local_ip": "192.0.2.2"}, {"auto_local_ip": False}])
+def test_an_address_the_caller_chose_is_never_compared(driver: Any, options: dict[str, Any],  # noqa: F811
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_rust_capture, "QUIET_RECHECK_SECONDS", 0.1)
+    shared = hub.CaptureHub(live_options=LiveCaptureOptions(**options))
+    shared.raw()
+    with shared:
+        driver.set_addresses(["192.0.2.9"])
+        before = driver.route_lookups
+        until(lambda: driver.route_lookups >= before + 3)
+        assert shared.health.capture_restarts == 0 and shared.capture_error is None
+
+
+def test_a_standalone_session_ends_when_its_automatic_address_changes(driver: Any,  # noqa: F811
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_rust_capture, "QUIET_RECHECK_SECONDS", 0.15)
+    live = LiveRawSession()
+    live.start()
+    driver.set_addresses(["192.0.2.9"])
+    until(lambda: live.error is not None)
+    with pytest.raises(CaptureDriverError, match="local address of scripted0 changed from 192.0.2.2 to 192.0.2.9"):
+        live.stop()

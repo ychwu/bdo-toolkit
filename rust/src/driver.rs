@@ -99,6 +99,8 @@ pub trait Driver: Send + Sync {
     /// The device the default route uses and its first IPv4 address.
     /// Must not send anything.
     fn default_route(&self) -> Result<(String, Option<String>), StartError>;
+    /// The IPv4 addresses a device has now. Must not send anything.
+    fn addresses(&self, device: &str) -> Result<Vec<String>, StartError>;
     fn open(&self, device: &str, config: &OpenConfig) -> Result<Box<dyn Handle>, StartError>;
     fn version(&self) -> Result<String, StartError>;
 }
