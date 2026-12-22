@@ -8,6 +8,7 @@ hand so that the file holds exactly the bytes under test.
 
 from __future__ import annotations
 
+import os
 import random
 import struct
 from pathlib import Path
@@ -27,6 +28,22 @@ from test_frame_core import frame, random_capture
 
 CORES = ("python", pytest.param("rust", marks=pytest.mark.skipif(
     not core_available(), reason="compiled frame core is not built")))
+
+
+def _cores_of_this_run() -> tuple[Any, ...]:
+    """The core ``BDO_TOOLKIT_CORE`` names, or both when it names none.
+
+    The suite is run once per core with the variable set; a file that
+    would run every test on both cores in each of those runs follows it.
+    """
+    chosen = os.environ.get(_core.CORE_ENVIRONMENT_VARIABLE, "").strip().lower()
+    named = tuple(core for core in CORES if (core if isinstance(core, str) else core.values[0]) == chosen)
+    return named or CORES
+
+
+RUN_CORES = _cores_of_this_run()
+# For a test in such a file that does not depend on the core: one run.
+once = pytest.mark.parametrize("core", RUN_CORES[:1], indirect=True)
 
 
 def select(monkeypatch: pytest.MonkeyPatch, name: str) -> None:

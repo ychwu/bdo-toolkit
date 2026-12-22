@@ -18,14 +18,14 @@ from bdo_toolkit._protocol import BDOFrame, FlowKey
 
 from _support.captured import packet
 from test_frame_core import frame
-from test_raw_cores import CORES, select
+from test_raw_cores import RUN_CORES, select
 
 FLOW = FlowKey("192.0.2.1", 8889, "192.0.2.2", 40000)
 START = 5000
 SYN = 0x02
 
 
-@pytest.fixture(params=CORES, autouse=True)
+@pytest.fixture(params=RUN_CORES, autouse=True)
 def core(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
     select(monkeypatch, request.param)
     return str(request.param)

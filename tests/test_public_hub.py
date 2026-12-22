@@ -12,12 +12,13 @@ from typing import Any
 import pytest
 
 from bdo_toolkit import BDOEvent, EventFilter, LiveCaptureOptions, ProfileError, hub
-from bdo_toolkit import _capture_hub, _observation_session
+from bdo_toolkit import _capture_hub, _item_module, _observation_session
 from bdo_toolkit import _tracked_capture as live_module
 from bdo_toolkit._capture_runtime import CaptureStats
 from bdo_toolkit._captured_packets import CapturedPacket
 from bdo_toolkit._hub import FrameHub
 from bdo_toolkit._item_module import SharedItemModule
+from bdo_toolkit._origin.tracker import DepositOriginTracker
 from bdo_toolkit.agris._module import AgrisModule
 from bdo_toolkit.raw import RawMessage
 from bdo_toolkit.raw._module import RawModule
@@ -27,7 +28,7 @@ from _support.framing import framing_profile
 from test_agris_profiles import LAYOUT as AGRIS
 from test_frame_core import frame as raw_frame
 from test_hub import (  # noqa: F401  (core: every test runs on both cores)
-    FIN, GAME, SYN, HubCapture, Wire, agris, captures, core, drain, feed, make_hub, until, xp,
+    FIN, GAME, SYN, HubCapture, Wire, agris, captures, core, drain, feed, make_hub, once, until, xp,
 )
 from test_item_module import character_load, kinds, receipt, storage
 from test_xp import LAYOUT as XP
@@ -63,7 +64,15 @@ def session(wire: Wire) -> list[Any]:
 # Features and handles ---------------------------------------------------------
 
 
-def test_four_features_read_one_capture(captures: list[HubCapture], profile: Any, core: str) -> None:
+@pytest.fixture
+def quick_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short origin window, so a held storage event is not waited out."""
+    monkeypatch.setattr(DepositOriginTracker, "STALE_SECONDS", 0.2)
+    monkeypatch.setattr(_item_module, "_STALE_CHECK_SECONDS", 0.05)
+
+
+def test_four_features_read_one_capture(captures: list[HubCapture], profile: Any, core: str,
+                                        quick_origin: None) -> None:
     shared = hub.CaptureHub(profile=profile)
     raw, xp_handle = shared.raw(), shared.xp()
     assert shared.state == "stopped" and not shared.running
@@ -138,6 +147,7 @@ def test_raw_with_opcodes_delivers_only_those(captures: list[HubCapture]) -> Non
             shared.raw(opcodes=bad)  # type: ignore[arg-type]
 
 
+@once
 def test_a_feature_the_profile_cannot_serve_raises_at_the_call(profile: Any) -> None:
     without = hub.CaptureHub()
     with pytest.raises(ProfileError, match="needs an opcode profile"):
@@ -158,6 +168,7 @@ def test_a_feature_the_profile_cannot_serve_raises_at_the_call(profile: Any) -> 
         hub.CaptureHub(profile="no-such-profile.local")
 
 
+@once
 def test_the_features_take_what_their_sessions_take(captures: list[HubCapture], profile: Any) -> None:
     diagnostics: list[Any] = []
     observations: list[Any] = []
@@ -252,25 +263,11 @@ def test_closing_a_handle_leaves_the_others_running(captures: list[HubCapture], 
         shared.raw()
 
 
-def test_a_backend_failure_reaches_every_handle(captures: list[HubCapture], profile: Any) -> None:
-    shared = hub.CaptureHub(profile=profile, reopen=False)
-    raw, mixed = shared.raw(), shared.xp(shared=True)
-    shared.start()
-    captures[0].running = False
-    with pytest.raises(Exception, match="stopped unexpectedly"):
-        raw.poll(5)
-    with pytest.raises(Exception, match="stopped unexpectedly"):
-        shared.poll(5)
-    assert shared.error is not None and shared.state == "stopped"
-    with pytest.raises(Exception, match="stopped unexpectedly"):
-        shared.stop()
-    assert mixed.closed
-
-
 # One reader for several features --------------------------------------------------
 
 
-def test_one_thread_reads_shared_features_in_stream_order(captures: list[HubCapture], profile: Any) -> None:
+def test_one_thread_reads_shared_features_in_stream_order(captures: list[HubCapture], profile: Any,
+                                                          quick_origin: None) -> None:
     shared = hub.CaptureHub(profile=profile)
     xp_handle, items = shared.xp(shared=True), shared.items(shared=True)
     balance = shared.agris(expected_maximum_points=100_000, shared=True)
@@ -337,7 +334,8 @@ def test_a_flood_on_one_shared_feature_does_not_crowd_out_another(
     assert isinstance(resumed[1][1], RawMessage)  # type: ignore[index]
 
 
-def test_the_hub_iterates_shared_features_from_another_thread(captures: list[HubCapture], profile: Any) -> None:
+def test_the_hub_iterates_shared_features_from_another_thread(captures: list[HubCapture], profile: Any,
+                                                              quick_origin: None) -> None:
     shared = hub.CaptureHub(profile=profile)
     shared.xp(shared=True)
     shared.items(shared=True)
@@ -407,6 +405,7 @@ def test_replay_gives_each_feature_what_its_module_gets_alone(
                          ("items", "item_received")]
 
 
+@once
 def test_replay_checks_its_arguments(tmp_path: Any, profile: Any) -> None:
     with pytest.raises(ValueError, match="unknown feature"):
         hub.replay(tmp_path / "x.pcap", features=["loot"])  # type: ignore[list-item]
@@ -451,6 +450,7 @@ def test_a_failing_feature_ends_alone_in_replay(captures: list[HubCapture], tmp_
 # Imports ------------------------------------------------------------------------
 
 
+@once
 def test_importing_the_hub_loads_no_capture_backend_and_no_solare() -> None:
     code = ("import sys, bdo_toolkit.hub as hub\n"
             "loaded = [name for name in sys.modules if name == 'scapy' or name.startswith('scapy.')"
@@ -463,6 +463,7 @@ def test_importing_the_hub_loads_no_capture_backend_and_no_solare() -> None:
     subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
 
 
+@once
 def test_the_public_names_are_exported() -> None:
     assert set(hub.__all__) >= {"CaptureHub", "FeatureHandle", "HubHealth", "ItemModuleDetail",
                                 "ModuleInterrupted", "ModuleResumed", "ModuleStatus", "replay"}
@@ -692,6 +693,7 @@ def reopened(monkeypatch: pytest.MonkeyPatch) -> Captures:
 
     monkeypatch.setattr(live_module, "LivePacketCapture", factory)
     monkeypatch.setattr(_capture_hub, "REOPEN_WAIT_SECONDS", (0.05, 0.1, 0.15, 0.2, 0.25))
+    monkeypatch.setattr(_observation_session, "_STATS_SECONDS", 0.05)
     return made
 
 
@@ -812,16 +814,28 @@ def test_a_failed_first_start_still_raises(reopened: Captures) -> None:
         raw.poll(1)
 
 
-def test_without_reopen_the_hub_ends_with_the_error(reopened: Captures) -> None:
-    shared = hub.CaptureHub(reopen=False)
-    raw = shared.raw()
+@pytest.mark.parametrize("failure", ["error", "stopped"])
+def test_without_reopen_a_backend_failure_reaches_every_handle_and_ends_the_hub(
+    reopened: Captures, profile: Any, failure: str,
+) -> None:
+    shared = hub.CaptureHub(profile=profile, reopen=False)
+    raw, mixed = shared.raw(), shared.xp(shared=True)
     shared.start()
-    reopened[0].error = OSError("the adapter went away")
-    with pytest.raises(OSError, match="went away"):
+    if failure == "error":
+        reopened[0].error = OSError("the adapter went away")
+        kind, text = OSError, "went away"
+    else:
+        reopened[0].running = False
+        kind, text = Exception, "stopped unexpectedly"
+    with pytest.raises(kind, match=text):
         raw.poll(5)
-    with pytest.raises(OSError):
+    with pytest.raises(kind, match=text):
+        shared.poll(5)
+    assert shared.error is not None and shared.state == "stopped"
+    with pytest.raises(kind, match=text):
         shared.stop()
-    assert len(reopened) == 1 and shared.state == "stopped" and shared.health.capture_restarts == 0
+    assert mixed.closed
+    assert len(reopened) == 1 and shared.health.capture_restarts == 0
     with pytest.raises(TypeError):
         hub.CaptureHub(reopen=1)  # type: ignore[arg-type]
 

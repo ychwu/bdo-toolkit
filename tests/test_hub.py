@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from bdo_toolkit import CaptureIntegrityError, LiveCaptureOptions
+from bdo_toolkit import _observation_session
 from bdo_toolkit import _tracked_capture as live_module
 from bdo_toolkit._capture_hub import CaptureHub
 from bdo_toolkit._capture_runtime import CaptureStats
@@ -30,7 +31,7 @@ from _support.captured import packet
 from _support.frame_core import core_available
 from test_agris_session import FakeCapture, frames as agris_frames
 from test_frame_core import frame as raw_frame, random_capture
-from test_raw_cores import CORES, select
+from test_raw_cores import RUN_CORES, once, select
 from test_xp import LAYOUT as XP, frame as xp_frame
 
 GAME = FlowKey("192.0.2.1", 8889, "192.0.2.2", 40000)
@@ -40,7 +41,7 @@ FILLER = 0x7777
 SYN, ACK, FIN, RST = 0x02, 0x18, 0x11, 0x04
 
 
-@pytest.fixture(params=CORES, autouse=True)
+@pytest.fixture(params=RUN_CORES, autouse=True)
 def core(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
     select(monkeypatch, request.param)
     return str(request.param)
@@ -534,6 +535,7 @@ def test_a_module_that_fails_while_ending_stays_isolated() -> None:
     assert good.frames == 1 and good.end == [None]
 
 
+@once
 def test_reader_waits_until_an_item_an_end_or_the_timeout() -> None:
     reader: ModuleReader[int] = ModuleReader(2)
     started = time.monotonic()
@@ -630,6 +632,8 @@ def captures(monkeypatch: pytest.MonkeyPatch) -> list[HubCapture]:
         return made[-1]
 
     monkeypatch.setattr(live_module, "LivePacketCapture", factory)
+    # The counters are read every second; no test should wait that out.
+    monkeypatch.setattr(_observation_session, "_STATS_SECONDS", 0.05)
     return made
 
 
@@ -880,7 +884,7 @@ def test_driver_drops_interrupt_once_per_report(captures: list[HubCapture]) -> N
         assert isinstance(module.reader.poll(5), ModuleResumed)
         assert module.reader.poll(5).net_xp == 0  # type: ignore[union-attr]
         assert hub.running and hub.health.pcap_dropped == 4
-        assert module.reader.poll(1.3) is None  # The unchanged counter is no new loss.
+        assert module.reader.poll(0.3) is None  # The unchanged counter is no new loss.
 
 
 def test_a_backend_failure_reaches_every_reader(captures: list[HubCapture]) -> None:
@@ -916,6 +920,8 @@ def test_a_module_may_detach_itself_from_inside_a_packet(captures: list[HubCaptu
 def test_an_idle_worker_sleeps_until_something_is_due(
     captures: list[HubCapture], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The real timer: the test counts how often an idle worker wakes.
+    monkeypatch.setattr(_observation_session, "_STATS_SECONDS", 1.0)
     hub, module = CaptureHub(), RawModule()
     hub.attach(module)
     idles: list[float] = []
@@ -950,6 +956,7 @@ def test_an_idle_worker_sleeps_until_something_is_due(
 # Captured bytes -------------------------------------------------------------
 
 
+@once
 def test_the_sniffer_hands_over_bytes_and_filters_on_the_headers(monkeypatch: pytest.MonkeyPatch) -> None:
     from scapy.layers.l2 import Ether
 
@@ -997,6 +1004,7 @@ def test_the_sniffer_hands_over_bytes_and_filters_on_the_headers(monkeypatch: py
 
 @pytest.mark.parametrize("suffix", [".pcap", ".pcapng"])
 @pytest.mark.parametrize("link_type", [1, 0, 101])
+@once
 def test_the_writer_keeps_bytes_times_and_link_type(tmp_path: Any, suffix: str, link_type: int) -> None:
     from scapy.utils import RawPcapNgReader, RawPcapReader
 

@@ -20,13 +20,13 @@ from _support.captured import packet
 from test_frame_core import frame as message, random_capture
 from test_hub import ACK, GAME, OTHER, SYN, Wire, feed, feed_raw, make_hub, settle_gap
 from _support.frame_core import core_available
-from test_raw_cores import CORES, select
+from test_raw_cores import RUN_CORES, once, select
 
 STORAGE, DECREMENT, RECEIPT = 0x1643, 0x0E6A, 0x2222
 WINDOWS = {STORAGE: 3, DECREMENT: 1}
 
 
-@pytest.fixture(params=CORES, autouse=True)
+@pytest.fixture(params=RUN_CORES, autouse=True)
 def core(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
     select(monkeypatch, request.param)
     return str(request.param)
@@ -281,6 +281,7 @@ def test_a_module_can_ask_for_everything_and_stop_again() -> None:
 
 
 @pytest.mark.skipif(not core_available(), reason="compiled frame core is not built")
+@once
 def test_both_cores_mark_the_same_frames_and_deliver_the_same_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     rng = random.Random("windows-both-cores")
     marked = 0
