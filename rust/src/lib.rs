@@ -173,14 +173,7 @@ impl Inner {
         let packet = self.fed + 1;
         self.out.owed = false;
         self.feed_one(link_type, timestamp, data, counters);
-        if self.widening && self.out.owed {
-            // A module was handed a frame and may ask for every message
-            // because of it, from the next packet on. It cannot say so in
-            // time while this thread is ahead of it, so every message is
-            // delivered until the reader says it did not ask.
-            self.widened = true;
-            self.widened_at = packet;
-        }
+        self.widen_if_owed(packet);
         if self.out.records.len() > first {
             let rejected = match self.out.records.last() {
                 Some(Record::Rejected { .. }) => {
@@ -212,6 +205,18 @@ impl Inner {
         self.idle = false;
     }
 
+    /// A module was handed a frame and may ask for every message because
+    /// of it, from the next packet on. It cannot say so in time while a
+    /// capture thread is ahead of it, so every message is delivered until
+    /// the reader says it did not ask.
+    fn widen_if_owed(&mut self, packet: u64) {
+        if self.widening && self.out.owed {
+            self.widened = true;
+            self.widened_at = packet;
+        }
+        self.out.owed = false;
+    }
+
     fn service_mark(&mut self, now: f64, counters: &Counters, packet: u64) {
         let first = self.out.records.len();
         let clock = self.latest_segment;
@@ -227,6 +232,8 @@ impl Inner {
             counters,
         };
         self.manager.service(now, &mut env);
+        // A gap that timed out can release a wanted frame as well.
+        self.widen_if_owed(packet);
         if self.out.records.len() > first {
             self.marks.push(Mark {
                 first,

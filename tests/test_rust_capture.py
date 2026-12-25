@@ -23,7 +23,7 @@ from bdo_toolkit._rust_capture import CaptureDriverError, RustPacketCapture
 
 from _support.frame_core import core_available
 from test_frame_core import frame, new_core, random_capture
-from test_hub import GAME, SYN, Wire, until
+from test_hub import GAME, OTHER, SYN, Wire, until
 from test_raw_cores import select
 
 pytestmark = pytest.mark.skipif(not core_available(), reason="compiled frame core is not built")
@@ -556,6 +556,46 @@ def test_a_module_that_asks_for_everything_misses_nothing_while_the_capture_is_a
     play(driver, *packets)
     # The capture frames every packet before the first one is dispatched.
     until(lambda: capture.packets == len(packets))
+    deadline = time.monotonic() + 10
+    while len(module.seen) < len(expected.seen) and time.monotonic() < deadline:
+        hub.take(0.05)
+    hub.take(0.05)
+    capture.stop()
+    assert module.seen == expected.seen
+
+
+def test_a_wanted_message_released_by_a_gap_timeout_widens_too(driver: Any) -> None:
+    from bdo_toolkit._hub import FrameHub
+
+    wire = Wire()
+    before = [wire.flag(SYN), wire.flag(SYN, OTHER), wire.send(frame(OWN, 20))]
+    wire.lose()
+    behind = wire.send(frame(OPEN, 20))
+    wire.wait(2.0)
+    # A packet of another connection moves the clock past the gap's
+    # deadline: the service it makes due releases the opening message.
+    after = [wire.send(frame(0x0200, 20), OTHER),
+             *(wire.send(frame(opcode, 20)) for opcode in (0x0201, 0x0202, 0x0203, CLOSE, 0x0200))]
+
+    reference, expected = FrameHub(PORTS, live=True), Watcher()
+    reference.attach(expected)
+    for item in (*before, behind, *after):
+        reference.feed(item.link_type, item.timestamp, item.data)
+    assert expected.seen == [OWN, OPEN, 0x0201, 0x0202, 0x0203, CLOSE]
+
+    hub, module = FrameHub(PORTS, live=True), Watcher()
+    hub.captured = True
+    hub.attach(module)
+    capture = capture_on(hub.capture_core)
+    capture.start()
+    play(driver, *before, behind)
+    until(lambda: capture.packets == 4)
+    hub.take(0.05)
+    hub.take(0.05)
+    assert module.seen == [OWN]
+    # The reader is caught up; the rest is framed before it reads again.
+    play(driver, *after)
+    until(lambda: capture.packets == 4 + len(after))
     deadline = time.monotonic() + 10
     while len(module.seen) < len(expected.seen) and time.monotonic() < deadline:
         hub.take(0.05)
