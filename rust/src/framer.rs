@@ -550,6 +550,8 @@ impl Framer {
             env.out.owed = true;
         }
         if owed || env.wide {
+            // Counts what leaves the core. While delivery is widened that
+            // includes frames no module wanted, which the hub then drops.
             env.counters.inc(C::frames_delivered);
             let start = env.out.arena.len();
             env.out.arena.extend_from_slice(message);

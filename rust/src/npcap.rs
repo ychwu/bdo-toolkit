@@ -385,8 +385,7 @@ impl Driver for Npcap {
         ))
     }
 
-    /// Asks Windows which interface it would use for 8.8.8.8. This reads
-    /// the routing table; nothing is sent.
+    /// The IPv4 addresses Npcap lists for the adapter now.
     fn addresses(&self, device: &str) -> Result<Vec<String>, StartError> {
         let listed = devices(api()?)?;
         match find(&listed, device) {
@@ -398,6 +397,8 @@ impl Driver for Npcap {
         }
     }
 
+    /// Asks Windows which interface it would use for 8.8.8.8. This reads
+    /// the routing table; nothing is sent.
     fn default_route(&self) -> Result<(String, Option<String>), StartError> {
         let listed = devices(api()?)?;
         let destination = SocketAddress {
