@@ -79,7 +79,7 @@ def take_all(core: Any, driver: Any) -> list[Any]:
     batches: list[Any] = []
     deadline = time.monotonic() + 10
     while True:
-        taken, quiet = core.take(0.05)
+        taken, quiet, _ = core.take(0.05)
         batches.extend(taken)
         if quiet and not driver.pending:
             return batches
@@ -152,7 +152,7 @@ def test_a_read_error_ends_the_capture_with_the_drivers_text(driver: Any) -> Non
     core.take(0.05)
     began = time.monotonic()
     driver.fail("The interface disappeared (error code ERROR_DEVICE_REMOVED)")
-    assert core.take(5.0) == ([], False)
+    assert core.take(5.0)[:2] == ([], False)
     assert time.monotonic() - began < 2, "the end must wake the reader"
     until(lambda: not capture.running)
     error = capture.error
@@ -169,16 +169,16 @@ def test_a_quiet_wire_returns_timeouts(driver: Any) -> None:
     core = service_core()
     capture = capture_on(core)
     capture.start()
-    until(lambda: core.take(0.02) == ([], True))
+    until(lambda: core.take(0.02)[:2] == ([], True))
     began = time.monotonic()
-    assert core.take(0.2) == ([], True)
+    assert core.take(0.2)[:2] == ([], True)
     assert 0.15 < time.monotonic() - began < 1.0
     # Packets that release nothing are still traffic: the wire is not quiet.
     wire = Wire()
     upstream = replace(GAME, source_port=40000, destination_port=8889)
     sender = threading.Timer(0.05, lambda: play(driver, wire.send(frame(0x1111, 20), upstream)))
     sender.start()
-    assert core.take(0.3) == ([], False)
+    assert core.take(0.3)[:2] == ([], False)
     sender.join()
     capture.stop()
 
@@ -189,7 +189,7 @@ def test_wake_returns_a_waiting_take_at_once(driver: Any) -> None:
     capture.start()
     core.wake()
     began = time.monotonic()
-    assert core.take(5.0) == ([], False)
+    assert core.take(5.0)[:2] == ([], False)
     assert time.monotonic() - began < 1
     capture.stop()
 
@@ -240,7 +240,7 @@ def test_the_bound_stops_reading_and_releases_without_loss(driver: Any) -> None:
     assert core.counters()["frames"] == 9 and driver.pending == len(packets) - 10
     seen: list[int] = []
     while len(seen) < 200:
-        taken, _ = core.take(1.0)
+        taken, _, _ = core.take(1.0)
         assert all(len(batch[4]) <= 10 for batch in taken)
         seen.extend(record.opcode for batch in taken for record in batch[4]
                     if type(record).__name__ == "Frame")
@@ -602,3 +602,58 @@ def test_a_wanted_message_released_by_a_gap_timeout_widens_too(driver: Any) -> N
     hub.take(0.05)
     capture.stop()
     assert module.seen == expected.seen
+
+
+# The time the modules are given ---------------------------------------------------
+
+
+def test_a_tick_after_a_take_is_never_ahead_of_the_frames_that_follow(driver: Any) -> None:
+    """The capture goes on framing after a take returned. The tick that
+    follows the take must carry the time of what the take returned."""
+    from bdo_toolkit._hub import FrameHub, HubModule
+
+    class Timed(HubModule):
+        name = "timed"
+
+        def __init__(self) -> None:
+            self.ticks: list[float] = []
+            self.late: list[tuple[float, float]] = []
+            self.frames = 0
+
+        def opcodes(self) -> frozenset[int] | None:
+            return frozenset({OWN})
+
+        def on_tick(self, now: float) -> None:
+            self.ticks.append(now)
+
+        def on_frame(self, frame: Any) -> None:
+            self.frames += 1
+            if self.ticks and frame.context.timestamp < self.ticks[-1]:
+                self.late.append((frame.context.timestamp, self.ticks[-1]))
+
+    wire = Wire()
+    first = [wire.flag(SYN), *(wire.send(frame(OWN, 20)) for _ in range(3))]
+    wire.wait(30.0)
+    second = [wire.send(frame(OWN, 20)) for _ in range(3)]
+
+    hub, module = FrameHub(PORTS, live=True), Timed()
+    hub.captured = True
+    hub.attach(module)
+    capture = capture_on(hub.capture_core)
+    capture.start()
+    play(driver, *first)
+    until(lambda: capture.packets == len(first))
+    hub.take(0.05)
+    assert module.frames == 3
+    # Between the take and the tick the capture frames thirty seconds more.
+    play(driver, *second)
+    until(lambda: capture.packets == len(first) + len(second))
+    hub.caught_up()
+    hub.tick()
+    assert module.ticks[-1] == stamped(first[-1].timestamp)
+    hub.take(0.05)
+    hub.caught_up()
+    hub.tick()
+    capture.stop()
+    assert module.frames == 6 and module.late == []
+    assert module.ticks[-1] == stamped(second[-1].timestamp)

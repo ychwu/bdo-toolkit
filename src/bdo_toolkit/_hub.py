@@ -177,6 +177,10 @@ class FrameHub:
         # the last packet dispatched while it did, until the core is told.
         self._widening: tuple[Any, bool] = (None, False)
         self._narrow: int | None = None
+        # The count and clock of what the last take from a compiled capture
+        # returned. The capture goes on framing after a take, so the core's
+        # own progress may be ahead of everything dispatched so far.
+        self._taken: tuple[int, float | None] | None = None
         # While a batch of a widened core is dispatched: the opcodes that
         # were wanted before its packet, or ``None`` for no limit.
         self._owed: frozenset[int] | None = None
@@ -258,6 +262,7 @@ class FrameHub:
                                          generations=self._generations, frames=self.messages)
         # The new core counts its packets from nothing.
         self._narrow = None
+        self._taken = None
         self._rebuild()
         for slot in self._slots:
             self._run(slot, slot.module.refresh_status)
@@ -332,7 +337,7 @@ class FrameHub:
             if not any(slot.module.widens and slot.opcodes is None for slot in self._slots):
                 core.narrow(self._narrow)
             self._narrow = None
-        batches, quiet = core.take(timeout)
+        batches, quiet, self._taken = core.take(timeout)
         if batches:
             if guard is None:
                 self._dispatch_batches(batches)
@@ -343,9 +348,29 @@ class FrameHub:
 
     def caught_up(self) -> None:
         """After ``take``, when packets were captured since the last call:
-        the count and clock every packet used to bring. The caller ticks."""
-        self._advance()
+        the count and clock every packet used to bring. The caller ticks.
+
+        They are those of the packets that take covered, never of what the
+        capture has framed since: a module must not be given a time ahead
+        of the frames it has seen."""
+        self._advance_to_taken()
         self._ticked = (self.messages, self.clock)
+
+    @property
+    def take_moved(self) -> bool:
+        """Whether the last take covered packets whose count or clock the
+        modules were not ticked with yet."""
+        if self._taken is None:
+            return False
+        messages, latest = self._taken
+        return messages > self._ticked[0] or (latest is not None and latest > self._ticked[1])
+
+    def _advance_to_taken(self) -> None:
+        if self._taken is not None:
+            messages, latest = self._taken
+            self.messages = max(self.messages, messages)
+            if latest is not None and latest > self.clock:
+                self.clock = latest
 
     def _dispatch_batches(self, batches: list[Any]) -> None:
         """Each batch is one call the capture thread made on the core: a
@@ -433,10 +458,12 @@ class FrameHub:
         self.clock = max(self.clock, now)
         self.observed_at = max(self.observed_at, now)
         if core is not None:
-            self._dispatch_batches(core.service_batches(now))
+            batches, self._taken = core.service_batches(now)
+            self._dispatch_batches(batches)
+            self._advance_to_taken()
         else:
             self._dispatch(self._source.service(now))
-        self._advance()
+            self._advance()
         return self.tcp_gap_resets - before
 
     def tick(self, now: float | None = None) -> None:

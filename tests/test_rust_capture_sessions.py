@@ -25,7 +25,7 @@ from _support.framing import framing_profile
 from test_agris_profiles import LAYOUT as AGRIS
 from test_frame_core import frame as raw_frame
 from test_hub import SYN, HubCapture, Wire, until, xp
-from test_item_module import kinds
+from test_item_module import character_load, kinds, storage
 from test_public_hub import read, rest, session
 from test_rust_capture import driver, play, stamped  # noqa: F401  (driver is a fixture)
 from test_xp import LAYOUT as XP
@@ -824,3 +824,75 @@ def test_a_feature_cannot_be_attached_from_a_callback_on_the_decode_thread(drive
         assert shared._handles == [raw]  # type: ignore[attr-defined]
         late = shared.xp()
         assert late.status.state != "failed" and shared.state == "capturing"
+
+
+# The time the modules are given -----------------------------------------------------
+
+
+def storage_of(warehouse: int) -> bytes:
+    message = bytearray(storage())
+    message[12:16] = warehouse.to_bytes(4, "little")
+    return bytes(message)
+
+
+def test_items_from_a_capture_far_ahead_equal_items_from_the_python_capture(
+        driver: Any, profile: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """A login's storage rows are a snapshot only while they arrive close
+    together in packet time. The capture frames the rest of the login, and
+    seconds more, between a take and the tick after it: the module must
+    still be given the time of what it has seen."""
+    from bdo_toolkit._hub import FrameHub
+
+    wire = Wire()
+    opening = [wire.flag(SYN), wire.send(character_load())]
+    for warehouse in range(1, 5):
+        wire.wait(0.05)
+        opening.append(wire.send(storage_of(warehouse)))
+    later = []
+    for warehouse in range(5, 13):
+        wire.wait(0.05)
+        later.append(wire.send(storage_of(warehouse)))
+    wire.wait(8.0)
+    later.append(wire.send(xp(100)))
+    opening, later = on_the_clock(opening), on_the_clock(later)
+    sent = [*opening, *later]
+
+    def items_of(shared: hub.CaptureHub, handle: Any) -> list[tuple[Any, ...]]:
+        assert shared.state == "stopped" and shared.error is None
+        return [(row.event_type, row.storage_id, row.timestamp) for row in rest(handle)]
+
+    made: list[HubCapture] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(_rust_capture, "_scripted_driver", None)
+        patch.setenv("BDO_TOOLKIT_CAPTURE", "python")
+        patch.setattr(live_module, "LivePacketCapture",
+                      lambda **options: made.append(HubCapture(**options)) or made[-1])
+        shared = hub.CaptureHub(profile=profile)
+        handle = shared.items()
+        with shared:
+            assert shared.health.capture == "python"
+            for packet in sent:
+                made[0].callback(packet)
+            until(lambda: shared.health.packets_processed == len(sent))
+        expected = items_of(shared, handle)
+    assert [row[0] for row in expected] == ["inventory_snapshot", *["storage_snapshot"] * 12]
+
+    caught_up, ahead = FrameHub.caught_up, []
+
+    def run_ahead(self: FrameHub) -> None:
+        if not ahead and self.messages >= len(opening) - 1:
+            # Everything of the opening is dispatched. Before the tick, the
+            # capture frames the rest.
+            ahead.append(True)
+            play(driver, *later)
+            until(lambda: self.capture_core.counters()["packets"] == len(sent))
+        caught_up(self)
+
+    monkeypatch.setattr(FrameHub, "caught_up", run_ahead)
+    shared = hub.CaptureHub(profile=profile)
+    handle = shared.items()
+    with shared:
+        assert shared.health.capture == "rust"
+        play(driver, *opening)
+        until(lambda: shared.health.packets_processed == len(sent))
+    assert ahead and items_of(shared, handle) == expected

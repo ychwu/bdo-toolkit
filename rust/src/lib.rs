@@ -29,7 +29,7 @@ use parse::{Parsed, PortSet};
 use reassembly::{FlowManager, Limits};
 
 /// Bumped whenever a record field, argument or meaning changes.
-const INTERFACE_VERSION: u32 = 8;
+const INTERFACE_VERSION: u32 = 9;
 
 pyo3::create_exception!(
     _framecore,
@@ -305,6 +305,10 @@ impl Inner {
         counters.set(C::pending_bytes, bytes as u64);
     }
 }
+
+/// `(frames, clock)`, as `FrameCore::progress` returns it.
+type Progress = (u64, Option<f64>);
+type Taken<'py> = (Bound<'py, PyList>, bool, Progress);
 
 fn opcode_list(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<u16>> {
     let mut opcodes = Vec::new();
@@ -796,11 +800,15 @@ impl FrameCore {
     }
 
     /// With a capture attached: wait up to `timeout` seconds for records,
-    /// without the interpreter lock. Returns `(batches, quiet)`; see
-    /// `batches_to_python`. `quiet` means the time passed and the capture
-    /// read no packet during it and found the driver empty.
-    fn take<'py>(&self, py: Python<'py>, timeout: f64) -> PyResult<(Bound<'py, PyList>, bool)> {
+    /// without the interpreter lock. Returns `(batches, quiet, progress)`;
+    /// see `batches_to_python`. `quiet` means the time passed and the
+    /// capture read no packet during it and found the driver empty.
+    /// `progress` is what `progress` gave at the moment the batches were
+    /// taken: the count and clock of exactly the packets they cover, not
+    /// of anything the capture framed since.
+    fn take<'py>(&self, py: Python<'py>, timeout: f64) -> PyResult<Taken<'py>> {
         let shared = Arc::clone(&self.shared);
+        let counters = Arc::clone(&self.counters);
         let wait = Duration::try_from_secs_f64(timeout).unwrap_or(Duration::ZERO);
         let taken = py.detach(move || {
             let deadline = Instant::now() + wait;
@@ -817,29 +825,36 @@ impl FrameCore {
             }
             inner.woken = false;
             let quiet = timed_out && inner.fed == fed && (inner.idle || !inner.capturing);
+            let progress = (counters.get(C::frames), inner.latest_segment);
             let batches = inner.take_batches();
             drop(inner);
             shared.space.notify_all();
-            Some((batches, quiet))
+            Some((batches, quiet, progress))
         });
-        let Some(((out, marks), quiet)) = taken else {
+        let Some(((out, marks), quiet, progress)) = taken else {
             return Err(CoreError::new_err("frame core lock is poisoned"));
         };
         // Reports an earlier failure of the core, if there was one.
         self.run(|_, _| ())?;
-        Ok((batches_to_python(py, out, marks)?, quiet))
+        Ok((batches_to_python(py, out, marks)?, quiet, progress))
     }
 
-    /// `service`, with what a capture left waiting before it, as batches.
-    fn service_batches<'py>(&self, py: Python<'py>, now: f64) -> PyResult<Bound<'py, PyList>> {
-        let (out, marks) = self.run(|inner, counters| {
+    /// `service`, with what a capture left waiting before it, as batches,
+    /// and the progress those batches bring the reader to, as `take` does.
+    fn service_batches<'py>(
+        &self,
+        py: Python<'py>,
+        now: f64,
+    ) -> PyResult<(Bound<'py, PyList>, Progress)> {
+        let ((out, marks), progress) = self.run(|inner, counters| {
             let packet = inner.fed;
             inner.service_mark(now, counters, packet);
             inner.update_gauges(counters);
-            inner.take_batches()
+            let progress = (counters.get(C::frames), inner.latest_segment);
+            (inner.take_batches(), progress)
         })?;
         self.shared.space.notify_all();
-        batches_to_python(py, out, marks)
+        Ok((batches_to_python(py, out, marks)?, progress))
     }
 
     /// `finish`, with what a capture left waiting before it, as batches.

@@ -238,8 +238,10 @@ class HubSession[R, S](ObservationSession[R, S]):
         if saved is not None and saved.stopped_because is not None:
             self._saving_stopped(saved.stopped_because)
         packets = self._captured_packets()
-        if self._captured_seen != before:
+        if self._captured_seen != before or self._hub.take_moved:
             # What every packet used to bring: the count, the clock, a tick.
+            # The capture's own count runs ahead of what a take returned, so
+            # a take can bring packets that were counted before it.
             self._hub.caught_up()
             self._refresh(None)
             self._update_status()
