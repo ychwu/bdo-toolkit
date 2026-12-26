@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import deque
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 import math
@@ -10,13 +11,9 @@ import time
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, RLock, Thread, Timer, current_thread
-from typing import Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
-from ._capture_backend import (
-    iter_pcap_file,
-    make_packet_handler,
-    validate_server_ports,
-)
+from ._capture_backend import validate_server_ports
 from ._capture_options import LiveCaptureOptions
 from ._capture_runtime import (
     CaptureEndpoint,
@@ -25,14 +22,19 @@ from ._capture_runtime import (
     _attach_cleanup_owner,
     _capture_is_clean,
 )
+from ._captured_packets import RAW_IP_LINK_TYPE, CapturedPacket, segment_packet
+from ._core import CaptureName, core_info, CoreName
 from ._deposit_origin import DecrementSpec, DepositOriginTracker
-from ._engine import PacketEngine, toolkit_event_from_record
+from ._engine import toolkit_event_from_record
+from ._frame_sources import iter_capture_file
+from ._framing import FrameMessageDecoder
+from ._hub import FrameHub, HubModule
 from ._profile_runtime import validate_runtime_profile
+from ._rust_capture import RustPacketCapture, rust_capture_selected
 from ._protocol import (
     BDOFrame,
-    CHARACTER_LOAD_CONTEXT,
+    DEDUP_HISTORY_LIMIT,
     DEFAULT_SERVER_PORTS,
-    MAX_PENDING_SEGMENTS,
     FlowKey,
     LootEvent,
     PacketContext,
@@ -51,42 +53,15 @@ from .profiles import (
 
 
 _PACKET_WORKER_STOP = object()
-_TARGET_FRAME_HISTORY_LIMIT = 4096
-type _TargetFrameKey = tuple[FlowKey, int, Optional[int], float, int, int]
-_INVENTORY_BOUNDARY_COHORT_LIMIT = 64
-type _InventoryBoundaryKey = tuple[FlowKey, int, int]
-
-
-class _FrameHistory:
-    """FIFO membership with a fixed budget; the collector owns synchronization."""
-
-    def __init__(self, limit: int) -> None:
-        self._limit = limit
-        self._keys: set[_TargetFrameKey] = set()
-        self._order: deque[_TargetFrameKey] = deque()
-
-    def __contains__(self, key: _TargetFrameKey) -> bool:
-        return key in self._keys
-
-    def add(self, key: _TargetFrameKey) -> None:
-        # Duplicate observations must not refresh their original retention age.
-        if key in self._keys:
-            return
-        self._keys.add(key)
-        self._order.append(key)
-        if len(self._order) > self._limit:
-            self._keys.remove(self._order.popleft())
-
-
-@dataclass
-class _InventoryBoundaryState:
-    """One fully decoded inventory wrapper awaiting boundary evidence."""
-
-    frame_key: _TargetFrameKey
-    stream_end: int
-    raw_message: bytes
-    records: list[LootEvent]
-    accepted: bool
+_FRAME_HISTORY_LIMIT = DEDUP_HISTORY_LIMIT
+# A connection this long without a segment is closed by a live session.
+_ITEM_FLOW_IDLE_SECONDS = 300.0
+# Messages delivered after a storage message (origin's lookahead) and after
+# an inventory decrement (the successors the manual ledger counts).
+_STORAGE_WINDOW = DepositOriginTracker.LOOKAHEAD_FRAMES
+_DECREMENT_WINDOW = 2
+type _FrameIdentity = tuple[FlowKey, int, Optional[int]]
+type _BatchKey = tuple[FlowKey, int, float]
 
 
 _ACTIVE_ORIGIN_SESSIONS: ContextVar[tuple[object, ...]] = ContextVar(
@@ -119,6 +94,10 @@ class LiveCaptureHealth:
     pcap_interface_dropped: Optional[int] = None
     capture_buffer_bytes: Optional[int] = None
     capture_buffer_fallback: bool = False
+    # Which packet-to-frame core produced these counts: "rust" or "python".
+    core: CoreName = "python"
+    # Which live capture read the packets: "rust" or "python" (scapy).
+    capture: CaptureName = "python"
 
     @property
     def capture_is_clean(self) -> bool:
@@ -144,6 +123,8 @@ class LiveCaptureHealth:
             "flow_state_evictions": self.flow_state_evictions,
             "capture_buffer_fallback": self.capture_buffer_fallback,
             "capture_is_clean": self.capture_is_clean,
+            "core": self.core,
+            "capture": self.capture,
         }
         optional = {
             "pcap_received": self.pcap_received,
@@ -196,8 +177,136 @@ def _needs_origin_tracking(
     )
 
 
+class _ItemModule(HubModule):
+    """The item decoder as a hub module; ``_EventCollector`` does the work."""
+
+    name = "items"
+    # Origin asks for every message while it holds an operation open.
+    widens = True
+
+    def __init__(self, collector: _EventCollector) -> None:
+        self._collector = collector
+
+    def opcodes(self) -> frozenset[int] | None:
+        return self._collector.opcodes_now()
+
+    def windows(self) -> Mapping[int, int]:
+        return self._collector.windows
+
+    def attached(self, hub: FrameHub, flows: Mapping[int, FlowKey]) -> None:
+        self._collector._bind(hub, self)
+
+    def on_frame(self, frame: BDOFrame) -> None:
+        self._collector._frame_arrived(frame)
+
+    def on_gap(self, flow: FlowKey, generation: int) -> None:
+        self._collector.flush()
+        self._collector._gap(flow, generation)
+
+    def on_evicted(self, flow: FlowKey, generation: int) -> None:
+        self._collector.flush()
+
+    def on_flow_close(self, flow: FlowKey, generation: int, cause: str) -> None:
+        self._collector.flush()
+        self._collector._close_flow(flow)
+
+    def on_tick(self, now: float) -> None:
+        self._collector.flush()
+
+
+class _ItemEngine:
+    """Captured packets into one item collector on a hub of its own."""
+
+    def __init__(self, collector: _EventCollector, hub: FrameHub) -> None:
+        self._collector = collector
+        self._hub = hub
+        self.core: CoreName = hub.core
+
+    @property
+    def server_ports(self) -> frozenset[int]:
+        return frozenset(self._hub.server_ports)
+
+    @property
+    def hub(self) -> FrameHub:
+        return self._hub
+
+    @property
+    def tcp_gap_resets(self) -> int:
+        """Cumulative reassembly resets caused by missing TCP segments."""
+
+        return self._hub.tcp_gap_resets
+
+    @property
+    def flow_state_evictions(self) -> int:
+        """Number of active flow states lost to the defensive resource cap."""
+
+        return self._hub.evictions
+
+    def feed(self, link_type: int, timestamp: float, data: bytes) -> None:
+        """One captured packet, exactly as the file or the socket held it."""
+        self._hub.feed(link_type, timestamp, data)
+        self._collector.flush()
+
+    def process_tcp_segment(
+        self,
+        *,
+        source_ip: str,
+        source_port: int,
+        destination_ip: str,
+        destination_port: int,
+        sequence: int,
+        payload: bytes,
+        timestamp: float,
+        syn: bool = False,
+        rst: bool = False,
+        fin: bool = False,
+    ) -> None:
+        """One TCP segment, for a caller that holds no captured packet."""
+        self.feed(
+            RAW_IP_LINK_TYPE,
+            timestamp,
+            segment_packet(
+                source_ip=source_ip,
+                source_port=source_port,
+                destination_ip=destination_ip,
+                destination_port=destination_port,
+                sequence=sequence,
+                payload=payload,
+                syn=syn,
+                rst=rst,
+                fin=fin,
+            ),
+        )
+
+    def service_gaps(self, now: float) -> int:
+        """Advance TCP gap deadlines even when no new packet arrives."""
+
+        resets = self._hub.service_gaps(now)
+        self._collector.flush()
+        return resets
+
+    def finish(self) -> None:
+        """Drain per-flow segments still pending at end of capture."""
+        self._hub.finish()
+        self._collector.flush()
+
+
+def make_packet_handler(engine: _ItemEngine) -> Callable[[object], None]:
+    """The live session's decoder entry for one captured, undissected packet."""
+
+    def handle(packet: object) -> None:
+        assert isinstance(packet, CapturedPacket)
+        engine.feed(packet.link_type, packet.timestamp, packet.data)
+
+    return handle
+
+
 class _EventCollector:
-    """Wire a PacketEngine to app-facing events with optional filtering.
+    """Turn the hub's frames into app-facing events with optional filtering.
+
+    One reassembler and one framer, the hub's, feed it whole messages. The
+    frames of one reassembled chunk are taken together: origin and the frame
+    observer see all of them before any is decoded, as they always did.
 
     Live storage deltas and neutral storage records take a short detour through
     the deposit-origin tracker (a few frames of lookahead). Independent manual
@@ -220,12 +329,9 @@ class _EventCollector:
         on_diagnostic: Optional[Callable[[DecoderDiagnostic], object]] = None,
         preflight: bool = True,
         _profile_authority: Optional[_ProfileAuthority] = None,
-        _max_pending_segments: int = MAX_PENDING_SEGMENTS,
-        _max_pending_bytes: Optional[int] = None,
-        _defer_gap_timeouts: bool = False,
-        _flow_close_observer: Optional[Callable[[FlowKey], None]] = None,
-        _flow_reset_observer: Optional[Callable[[FlowKey, int, int], None]] = None,
-        _unhinted_frame_observer: Optional[Callable[[BDOFrame], None]] = None,
+        _live: bool = False,
+        _hub: Optional[FrameHub] = None,
+        _attach: bool = True,
     ) -> None:
         if _profile_authority is not None:
             if opcode_profile is not None:
@@ -255,22 +361,14 @@ class _EventCollector:
         self._diagnostics_emitted = 0
         self._storage_incompatible = False
         self._storage_destination_validator = StorageDestinationValidator()
-        self._generic_storage_frames = _FrameHistory(_TARGET_FRAME_HISTORY_LIMIT)
-        self._accepted_storage_frames = _FrameHistory(_TARGET_FRAME_HISTORY_LIMIT)
-        self._generic_inventory_frames = _FrameHistory(_TARGET_FRAME_HISTORY_LIMIT)
-        self._generic_activity_frames = _FrameHistory(_TARGET_FRAME_HISTORY_LIMIT)
-        self._inventory_boundary_states: OrderedDict[
-            _InventoryBoundaryKey, _InventoryBoundaryState
-        ] = OrderedDict()
+        # Frames already decoded, by connection, generation and position.
+        self._decoded_frames: set[_FrameIdentity] = set()
+        self._decoded_frame_order: deque[_FrameIdentity] = deque()
+        self.duplicate_frames = 0
         self._storage_opcodes = frozenset(
             spec.opcode
             for spec in self.event_specs
             if spec.label == "INVENTORY_TO_STORAGE"
-        )
-        self._inventory_transfer_opcodes = frozenset(
-            spec.opcode
-            for spec in self.event_specs
-            if spec.label == "INVENTORY_TRANSFER"
         )
         self._activity_opcodes = frozenset(
             spec.opcode
@@ -296,108 +394,150 @@ class _EventCollector:
                     if spec.label == "INVENTORY_TO_STORAGE"
                 ),
             )
-        tracker = self._tracker
-        observe_storage_messages = self._storage_is_requested() or tracker is not None
-
-        def observe_frame(frame: BDOFrame) -> None:
-            self._remember_generic_target_frame(frame)
-            if tracker is not None:
-                tracker.observe_frame(frame)
-            if frame_observer is not None:
-                frame_observer(frame)
-
-        def close_flow(flow: FlowKey) -> None:
-            self._close_flow(flow)
-            if _flow_close_observer is not None:
-                _flow_close_observer(flow)
-
-        def reset_flow(flow: FlowKey, generation: int, sequence: int) -> None:
-            if tracker is not None:
-                tracker.reset_flow(flow, generation, sequence)
-            if _flow_reset_observer is not None:
-                _flow_reset_observer(flow, generation, sequence)
-
-        self.engine = PacketEngine(
-            server_ports=server_ports,
-            event_specs=loaded_specs.specs,
-            on_event=self._handle_record,
-            frame_observer=(
-                observe_frame
-                if tracker is not None
-                or frame_observer is not None
-                or self._storage_is_requested()
-                or self._inventory_snapshot_is_requested()
-                or self._activity_opcodes
-                else None
-            ),
-            stream_observer=(tracker.observe_stream if tracker is not None else None),
-            flow_close_observer=close_flow,
-            flow_reset_observer=(
-                reset_flow if tracker is not None or _flow_reset_observer is not None else None
-            ),
+        self._frame_observer = frame_observer
+        # Storage messages are accounted, and their records used, only when
+        # someone can receive a storage event.
+        self._storage_observed = self._storage_is_requested() or self._tracker is not None
+        self._decoder = FrameMessageDecoder(
+            loaded_specs.specs,
             message_observer=(
-                self._observe_storage_message if observe_storage_messages else None
+                self._observe_storage_message if self._storage_observed else None
             ),
-            max_pending_segments=_max_pending_segments,
-            max_pending_bytes=_max_pending_bytes,
-            defer_gap_timeouts=_defer_gap_timeouts,
-            unhinted_frame_observer=_unhinted_frame_observer,
         )
+        # A frame observer looks at every message. The decoders need the
+        # profile's opcodes. Origin needs those, the messages right after a
+        # storage message or an inventory decrement (delivered as windows),
+        # and every message while it holds an operation open.
+        profile_opcodes = {spec.opcode for spec in self.event_specs}
+        self.windows: dict[int, int] = {}
+        if self._tracker is not None and frame_observer is None:
+            self.windows = {
+                **{spec.opcode: _DECREMENT_WINDOW for spec in authority.decrement_specs},
+                **{opcode: _STORAGE_WINDOW for opcode in self._storage_opcodes},
+            }
+            profile_opcodes.update(self.windows)
+        self.wanted_opcodes: frozenset[int] | None = (
+            None if frame_observer is not None else frozenset(profile_opcodes)
+        )
+        # True while origin holds an operation and so receives everything.
+        self._watching = False
+        self._refresh: Optional[Callable[[], None]] = None
+        self._batch: list[BDOFrame] = []
+        # For each frame of the batch: does it repeat bytes its connection
+        # already passed, and that connection's latest frame time.
+        self._batch_marks: list[tuple[bool, float]] = []
+        self._batch_key: Optional[_BatchKey] = None
+        self._hub: Optional[FrameHub] = None
+        self.module = _ItemModule(self)
+        if _attach:
+            if _hub is None:
+                _hub = FrameHub(
+                    server_ports,
+                    live=_live,
+                    idle_seconds=_ITEM_FLOW_IDLE_SECONDS if _live else None,
+                )
+            _hub.attach(self.module)
+            self.engine = _ItemEngine(self, _hub)
+        # Otherwise a module of a shared hub owns this collector and feeds
+        # ``self.module`` itself.
         self._preflight_done = False
         if preflight:
             self.preflight()
 
-    def _handle_record(self, record: LootEvent, raw_message: bytes) -> None:
-        is_storage = record.label == "INVENTORY_TO_STORAGE"
-        is_inventory_snapshot = (
-            record.label == "INVENTORY_TRANSFER"
-            and record.source_context_candidate == CHARACTER_LOAD_CONTEXT
-        )
-        if is_storage:
-            frame_key = (
-                record.context.flow,
-                record.context.flow_generation,
-                record.stream_sequence,
-                record.context.timestamp,
-                record.opcode,
-                record.message_length,
-            )
-            with self._diagnostic_lock:
-                if frame_key not in self._accepted_storage_frames:
-                    # Target-signature recovery may find a valid-looking
-                    # storage wrapper inside another BDO frame. Only a
-                    # decoder candidate that also matched the generic
-                    # top-level boundary may enter origin/hydration/event state.
-                    return
-        if is_inventory_snapshot:
-            for accepted_record, accepted_message in self._inventory_records_ready(
-                record,
-                raw_message,
-            ):
-                self._handle_accepted_record(accepted_record, accepted_message)
+    # --- frames from the hub ---
+
+    def _bind(self, hub: FrameHub, module: HubModule) -> None:
+        self._hub = hub
+        self._refresh = lambda: hub.refresh(module)
+
+    def opcodes_now(self) -> frozenset[int] | None:
+        """What to receive from the next packet on."""
+        return None if self._watching else self.wanted_opcodes
+
+    def _watch(self) -> None:
+        """Receive every message exactly while origin holds an operation.
+
+        An open operation counts the messages that follow it and compares
+        their times with its own, on any connection. Nothing else in the
+        item path reads a message outside the profile and its windows.
+        """
+        tracker = self._tracker
+        if tracker is None or self.wanted_opcodes is None:
             return
-        if not is_storage:
-            frame_key = (
-                record.context.flow,
-                record.context.flow_generation,
-                record.stream_sequence,
-                record.context.timestamp,
-                record.opcode,
-                record.message_length,
-            )
-            with self._diagnostic_lock:
-                if frame_key not in self._generic_activity_frames:
-                    return
-        self._handle_accepted_record(record, raw_message)
+        watching = tracker.has_pending()
+        if watching != self._watching:
+            self._watching = watching
+            if self._refresh is not None:
+                self._refresh()
 
-    def _handle_accepted_record(
-        self,
-        record: LootEvent,
-        raw_message: bytes,
-    ) -> None:
-        """Normalize and classify one record with proven message boundaries."""
+    def _frame_arrived(self, frame: BDOFrame) -> None:
+        """Hold a frame until the rest of its reassembled chunk has arrived."""
+        context = frame.context
+        key = (context.flow, context.flow_generation, context.timestamp)
+        if key != self._batch_key:
+            # Segments released together after a hole keep their own times.
+            self.flush()
+            self._batch_key = key
+        self._batch.append(frame)
+        hub = self._hub
+        assert hub is not None
+        self._batch_marks.append((hub.frame_behind, hub.flow_latest))
+
+    def flush(self) -> None:
+        """Decode the frames held since the last packet or connection event."""
+        frames = self._batch
+        if not frames:
+            return
+        marks = self._batch_marks
+        self._batch, self._batch_key, self._batch_marks = [], None, []
+        tracker = self._tracker
+        frame_observer = self._frame_observer
+        if tracker is not None:
+            tracker.begin_frames(frames)
+        for frame, (behind, latest) in zip(frames, marks):
+            if frame.opcode in self._storage_opcodes and frame.flag == 0 and self._storage_observed:
+                self._observe_short_storage_frame(frame)
+            if tracker is not None:
+                tracker.observe_frame(frame, behind=behind, latest=latest)
+            if frame_observer is not None:
+                frame_observer(frame)
+        decode = self._decoder.decode
+        for frame in frames:
+            records = decode(frame)
+            if not records or self._is_duplicate_frame(frame):
+                continue
+            for record in records:
+                self._handle_record(record, frame.message)
+        if tracker is not None:
+            tracker.release_frames(frames[0].context.flow)
+            self._watch()
+
+    def _is_duplicate_frame(self, frame: BDOFrame) -> bool:
+        """Has this connection already delivered a message at this position?"""
+        identity = (frame.context.flow, frame.context.flow_generation, frame.stream_sequence)
+        if identity in self._decoded_frames:
+            self.duplicate_frames += 1
+            return True
+        self._decoded_frames.add(identity)
+        self._decoded_frame_order.append(identity)
+        if len(self._decoded_frame_order) > _FRAME_HISTORY_LIMIT:
+            self._decoded_frames.discard(self._decoded_frame_order.popleft())
+        return False
+
+    def _gap(self, flow: FlowKey, generation: int) -> None:
+        if self._tracker is not None:
+            assert self._hub is not None
+            self._tracker.reset_flow(flow, generation, self._hub.gap_resume)
+
+    def _handle_record(self, record: LootEvent, raw_message: bytes) -> None:
+        """Normalize and classify one record of a whole top-level message."""
 
         is_storage = record.label == "INVENTORY_TO_STORAGE"
+        if is_storage:
+            if not self._storage_observed:
+                return
+        elif record.opcode not in self._activity_opcodes:
+            return
         if is_storage:
             self._revalidate_storage_destination(record, raw_message)
         event = toolkit_event_from_record(record)
@@ -448,85 +588,6 @@ class _EventCollector:
             self._hydration.observe_storage(event)
         else:
             self._deliver(event)
-
-    def _inventory_records_ready(
-        self,
-        record: LootEvent,
-        raw_message: bytes,
-    ) -> tuple[tuple[LootEvent, bytes], ...]:
-        """Require a top-level frame or an exact adjacent target-wrapper pair.
-
-        The generic scanner can remain synchronized to a false outer-frame
-        chain after capture begins midstream. Two fully decoded inventory
-        wrappers that are exactly adjacent in one TCP generation recover that
-        historical case without restoring the unsafe "any nested signature"
-        rule. A lone unframed wrapper is retained only until another wrapper
-        proves adjacency; flow close/finalization discard it.
-        """
-
-        stream_sequence = record.stream_sequence
-        frame_key: _TargetFrameKey = (
-            record.context.flow,
-            record.context.flow_generation,
-            stream_sequence,
-            record.context.timestamp,
-            record.opcode,
-            record.message_length,
-        )
-        with self._diagnostic_lock:
-            top_level = frame_key in self._generic_inventory_frames
-            if stream_sequence is None:
-                return ((record, raw_message),) if top_level else ()
-
-            boundary_key: _InventoryBoundaryKey = (
-                record.context.flow,
-                record.context.flow_generation,
-                record.opcode,
-            )
-            state = self._inventory_boundary_states.pop(boundary_key, None)
-            ready: tuple[tuple[LootEvent, bytes], ...]
-
-            if state is not None and state.frame_key == frame_key:
-                if state.accepted:
-                    ready = ((record, raw_message),)
-                elif top_level:
-                    ready = tuple(
-                        (pending, state.raw_message) for pending in state.records
-                    ) + ((record, raw_message),)
-                    state.records.clear()
-                    state.accepted = True
-                else:
-                    state.records.append(record)
-                    ready = ()
-                self._inventory_boundary_states[boundary_key] = state
-                return ready
-
-            if state is not None and state.stream_end == stream_sequence:
-                ready = (
-                    tuple((pending, state.raw_message) for pending in state.records)
-                    + ((record, raw_message),)
-                )
-                accepted = True
-            elif top_level:
-                ready = ((record, raw_message),)
-                accepted = True
-            else:
-                ready = ()
-                accepted = False
-
-            self._inventory_boundary_states[boundary_key] = _InventoryBoundaryState(
-                frame_key=frame_key,
-                stream_end=stream_sequence + record.message_length,
-                raw_message=raw_message,
-                records=[] if accepted else [record],
-                accepted=accepted,
-            )
-            while (
-                len(self._inventory_boundary_states)
-                > _INVENTORY_BOUNDARY_COHORT_LIMIT
-            ):
-                self._inventory_boundary_states.popitem(last=False)
-            return ready
 
     def _after_origin(self, event: BDOEvent) -> None:
         """Give independent live evidence precedence over hydration inference."""
@@ -586,11 +647,8 @@ class _EventCollector:
         # tracker. Close that tracker only after those records arrive.
         if self._tracker is not None:
             self._tracker.close_flow(flow)
+            self._watch()
         self._storage_destination_validator.close_flow(flow)
-        with self._diagnostic_lock:
-            for key in tuple(self._inventory_boundary_states):
-                if key[0] == flow:
-                    del self._inventory_boundary_states[key]
         self._hydration.close_flow(
             Flow(
                 source_ip=flow.source_ip,
@@ -635,11 +693,6 @@ class _EventCollector:
             self.event_filter.event_types
             & {"storage_delta", "storage_record", "storage_snapshot"}
         )
-
-    def _inventory_snapshot_is_requested(self) -> bool:
-        if self.event_filter is None or self.event_filter.event_types is None:
-            return True
-        return "inventory_snapshot" in self.event_filter.event_types
 
     def preflight(self) -> None:
         """Emit profile-level compatibility diagnostics exactly once."""
@@ -705,31 +758,19 @@ class _EventCollector:
         context: PacketContext,
         stream_sequence: Optional[int],
     ) -> None:
-        frame_key = (
-            context.flow,
-            context.flow_generation,
-            stream_sequence,
-            context.timestamp,
-            opcode,
-            message_length,
-        )
         rejected = status != "decoded"
         with self._diagnostic_lock:
-            if frame_key not in self._generic_storage_frames:
-                return
             self._storage_messages_observed += 1
             if rejected:
                 self._storage_geometry_failures += 1
-                # The target scanner reports only a complete candidate that
-                # exactly matches a generic top-level frame boundary; nested
-                # signatures and uniquely valid same-opcode families are
-                # excluded before this callback. One rejected storage wrapper
-                # is therefore enough to tell a production app that its active
-                # profile is incompatible with observed traffic.
+                # Only a whole top-level message is reported here, and a
+                # uniquely valid same-opcode family is excluded before this
+                # callback. One rejected storage wrapper is therefore enough
+                # to tell a production app that its active profile is
+                # incompatible with observed traffic.
                 self._storage_incompatible = True
             else:
                 self._storage_messages_decoded += 1
-                self._accepted_storage_frames.add(frame_key)
         if rejected:
             self._emit_diagnostic(
                 code="storage_decoder_incompatible",
@@ -742,42 +783,13 @@ class _EventCollector:
                 ),
             )
 
-    def _remember_generic_target_frame(self, frame: BDOFrame) -> None:
-        is_storage = frame.opcode in self._storage_opcodes
-        is_inventory = frame.opcode in self._inventory_transfer_opcodes
-        is_activity = frame.opcode in self._activity_opcodes
-        if not is_storage and not is_inventory and not is_activity:
-            return
-        key = (
-            frame.context.flow,
-            frame.context.flow_generation,
-            frame.stream_sequence,
-            frame.context.timestamp,
-            frame.opcode,
-            frame.length,
-        )
-        with self._diagnostic_lock:
-            if is_activity:
-                self._generic_activity_frames.add(key)
-            if is_storage:
-                self._generic_storage_frames.add(key)
-            if is_inventory:
-                self._generic_inventory_frames.add(key)
-
-        if (
-            is_storage
-            and frame.flag == 0
-            and (self._storage_is_requested() or self._tracker is not None)
-        ):
-            self._observe_short_storage_frame(frame)
-
     def _observe_short_storage_frame(self, frame: BDOFrame) -> None:
         """Account for framed storage messages excluded by target length gates."""
         candidates = tuple(
             spec for spec in self.event_specs if spec.opcode == frame.opcode
         )
         if any(frame.length >= spec.min_message_length for spec in candidates):
-            # The target scanner owns normal candidates and same-opcode
+            # The message decoder owns normal candidates and same-opcode
             # alternatives, including their ambiguity/rejection accounting.
             return
         for spec in candidates:
@@ -838,16 +850,23 @@ class _EventCollector:
         while self._events:
             yield self._events.popleft()
 
+    def holds_events(self) -> bool:
+        """Is any storage event waiting for origin or hydration evidence?"""
+        return (
+            self._tracker is not None and self._tracker.has_pending()
+        ) or self._hydration.has_pending()
+
     def flush_stale(self, now: float) -> None:
         if self._tracker is not None:
             self._tracker.flush_stale(now)
+            self._watch()
         self._hydration.flush_stale(now)
 
     def finalize(self) -> None:
-        with self._diagnostic_lock:
-            self._inventory_boundary_states.clear()
+        self.flush()
         if self._tracker is not None:
             self._tracker.finalize_all()
+            self._watch()
         self._hydration.finalize_all()
 
 
@@ -877,7 +896,7 @@ def replay_pcap(
         origin_observer=origin_observer,
         on_diagnostic=on_diagnostic,
     )
-    for _ in iter_pcap_file(Path(path), collector.engine):
+    for _ in iter_capture_file(Path(path), collector.engine):
         yield from collector.drain_events()
     collector.finalize()
     yield from collector.drain_events()
@@ -886,7 +905,8 @@ def replay_pcap(
 class LiveCaptureSession:
     """Controllable live capture for applications and long-running services.
 
-    ``start()`` begins capture in Scapy's background thread.  Consume events
+    ``start()`` begins capture on a thread of its own: of the compiled core
+    where that is the active capture, otherwise Scapy's.  Consume events
     with the blocking ``events()`` iterator or the timeout-aware ``poll()``
     method, and call ``stop()`` from the UI/control thread to wake consumers,
     finish TCP reassembly, and finalize pending deposit-origin decisions.
@@ -939,9 +959,12 @@ class LiveCaptureSession:
         self._finalizing = Event()
         self._stopped = Event()
         self._started = False
-        self._capture: Optional[LivePacketCapture] = None
+        self._capture: Any = None
+        # The compiled capture feeds the hub from its own thread.
+        self._captured = False
         self._collector: Optional[_EventCollector] = None
         self._packet_handler: Optional[Callable[[object], None]] = None
+        self._core: CoreName = core_info().name
         self._packet_worker: Optional[Thread] = None
         self._packet_worker_stop_signaled = False
         self._stop_monitor: Optional[Thread] = None
@@ -1029,7 +1052,11 @@ class LiveCaptureSession:
             capture is not None and capture.buffer_error is not None
         )
         with self._state_lock:
-            packets_accepted = self._packets_accepted
+            packets_accepted = (
+                capture.packets
+                if self._captured and capture is not None
+                else self._packets_accepted
+            )
             packet_queue_peak = self._packet_queue_peak
             packet_queue_overflows = self._packet_queue_overflows
             event_queue_peak = self._event_queue_peak
@@ -1045,6 +1072,8 @@ class LiveCaptureSession:
             pcap_interface_dropped=pcap_interface_dropped,
             capture_buffer_bytes=capture_buffer_bytes,
             capture_buffer_fallback=capture_buffer_fallback,
+            core=self._core,
+            capture="rust" if self._captured else "python",
         )
 
     @property
@@ -1075,16 +1104,39 @@ class LiveCaptureSession:
                     else None
                 ),
                 preflight=False,
+                _live=True,
             )
 
             packet_handler = make_packet_handler(collector.engine)
-            live_capture = LivePacketCapture(
-                capture_options=self._live_options,
-                # This callback deliberately performs only one non-blocking
-                # queue handoff. Protocol decode and event backpressure live
-                # on the worker below, not Scapy's native capture thread.
-                on_packet=self._enqueue_packet,
+            self._core = getattr(collector.engine, "core", self._core)
+            hub: Any = getattr(collector.engine, "hub", None)
+            self._captured = (
+                hub is not None
+                and rust_capture_selected()
+                and hub.capture_core is not None
             )
+            live_capture: Any
+            if self._captured:
+                # The capture thread feeds the hub; the worker below asks
+                # the hub for what it framed and does after each packet
+                # what feeding one does.
+                hub.captured = True
+                hub.packet_ticks = False
+                hub.after_packet = collector.flush
+                live_capture = RustPacketCapture(
+                    capture_options=self._live_options,
+                    core=hub.capture_core,
+                )
+            else:
+                live_capture = LivePacketCapture(
+                    capture_options=self._live_options,
+                    # This callback deliberately performs only one non-blocking
+                    # queue handoff. Protocol decode and event backpressure live
+                    # on the worker below, not Scapy's native capture thread.
+                    on_packet=self._enqueue_packet,
+                    # The packet reaches the worker as captured, undissected.
+                    captured_bytes=True,
+                )
             worker = Thread(
                 target=self._run_packet_worker,
                 name="bdo-toolkit-items",
@@ -1202,6 +1254,7 @@ class LiveCaptureSession:
 
         self._collector = None
         self._capture = None
+        self._captured = False
         self._packet_handler = None
         self._packet_worker = None
         self._packet_worker_stop_signaled = False
@@ -1364,6 +1417,9 @@ class LiveCaptureSession:
     def _run_packet_worker(self) -> None:
         """Decode FIFO packets and service gap clocks only at an idle boundary."""
 
+        if self._captured:
+            self._run_capture_worker()
+            return
         decode_enabled = True
         next_clock_service = time.monotonic() + self._POLL_INTERVAL_SECONDS
         while True:
@@ -1399,6 +1455,46 @@ class LiveCaptureSession:
                 # boundary too, so other idle flows do not starve their clock.
                 self._service_engine_clock()
                 next_clock_service = time.monotonic() + self._POLL_INTERVAL_SECONDS
+
+    def _run_capture_worker(self) -> None:
+        """The same work on a capture that feeds the hub itself.
+
+        The worker waits for what the capture framed, without the decoder
+        lock, and services the gap clocks only when the wire was quiet.
+        """
+
+        collector = self._collector
+        assert collector is not None
+        hub = collector.engine.hub
+        decode_enabled = True
+        while True:
+            if decode_enabled:
+                try:
+                    if hub.take(self._POLL_INTERVAL_SECONDS, self._decoder_lock):
+                        self._service_engine_clock()
+                except BaseException as exc:
+                    self._record_error(exc)
+                    self._stop_requested.set()
+                    decode_enabled = False
+            else:
+                # After decoder state fails, what is captured is discarded.
+                hub.capture_core.take(self._POLL_INTERVAL_SECONDS)
+            try:
+                stop = self._packet_queue.get_nowait() is _PACKET_WORKER_STOP
+            except Empty:
+                continue
+            if stop:
+                # The capture has ended by now. What it framed last is
+                # decoded before the end, as queued packets were.
+                try:
+                    if decode_enabled:
+                        hub.take(0.0, self._decoder_lock)
+                    else:
+                        hub.capture_core.take(0.0)
+                except BaseException as exc:
+                    self._record_error(exc)
+                    self._stop_requested.set()
+                return
 
     def _monitor_stop_request(self) -> None:
         """Monitor capture termination and stop without an active consumer."""
@@ -1468,6 +1564,9 @@ class LiveCaptureSession:
                     timeout=min(self._POLL_INTERVAL_SECONDS, remaining),
                 )
                 self._packet_worker_stop_signaled = True
+                collector = self._collector
+                if self._captured and collector is not None:
+                    collector.engine.hub.wake()
                 return True
             except Full:
                 continue

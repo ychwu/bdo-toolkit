@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Iterable, Optional
 
-from .._engine import _ITEM_MAX_ACTIVE_FLOWS
+from .._frame_sources import MAX_FLOWS as _ITEM_MAX_ACTIVE_FLOWS
 from .._protocol import (
     BDOFrame,
     EventSpec,

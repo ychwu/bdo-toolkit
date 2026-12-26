@@ -44,8 +44,17 @@ class _ManualDecrementLedger:
         self._manual_latest_timestamps: dict[_ManualFlowKey, float] = {}
         self._manual_suppressed_until: dict[_ManualFlowKey, float] = {}
 
-    def _observe_manual_frame_locked(self, frame: BDOFrame) -> None:
-        """Retain only calibrated decrement frames for manual correlation."""
+    def _observe_manual_frame_locked(
+        self,
+        frame: BDOFrame,
+        behind: bool = False,
+        latest: Optional[float] = None,
+    ) -> None:
+        """Retain only calibrated decrement frames for manual correlation.
+
+        ``behind`` and ``latest`` stand in for frames that were not shown:
+        the frontier and the connection's clock as every frame moved them.
+        """
 
         flow = frame.context.flow
         generation = frame.context.flow_generation
@@ -56,6 +65,7 @@ class _ManualDecrementLedger:
         self._manual_latest_timestamps[key] = max(
             now,
             self._manual_latest_timestamps.get(key, now),
+            now if latest is None else latest,
         )
 
         start = frame.stream_sequence
@@ -70,7 +80,7 @@ class _ManualDecrementLedger:
         # partly behind this frontier came from standalone retransmission
         # scanning and must not resurrect an old physical decrement.
         frontier = self._manual_frame_frontiers.get(key)
-        if frontier is not None and start < frontier:
+        if behind or (frontier is not None and start < frontier):
             return
 
         candidates = self._manual_candidates.get(key, ())

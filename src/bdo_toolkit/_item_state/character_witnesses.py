@@ -1,7 +1,7 @@
 """Calibration of the optional families after independent owner and slot discovery."""
 
 from __future__ import annotations
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import math
 import struct
@@ -414,8 +414,7 @@ def active_layouts(
     if named_pairs and all(pair == named_pairs[0] for pair in named_pairs):
         output["named"], output["portrait"] = named_pairs[0]
     else:
-        # Prefer the previous portrait opcode only when its layout and owner
-        # position also agree. Otherwise do not pick among multiple witnesses.
+        # Prefer an exact prior layout when available.
         prior = [
             p
             for p in portraits
@@ -425,6 +424,14 @@ def active_layouts(
             and p.stride == old_portrait.stride
         ]
         chosen = unique(labeled_portraits) or unique(prior or portraits)
+        if chosen is None:
+            # Equipment and owner already agree. A repeated entity update can
+            # also carry that gear. Prefer a unique single-record witness by
+            # opcode AND length, since the opcode can wrap unrelated messages.
+            occurrences = Counter((f.opcode, f.length) for f in e.neighbors)
+            chosen = unique([
+                p for p in portraits if occurrences[p.opcode, p.stride] == 1
+            ])
         if chosen:
             output["portrait"] = chosen
     return output

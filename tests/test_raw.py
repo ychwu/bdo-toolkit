@@ -2,9 +2,9 @@
 import pytest
 
 import bdo_toolkit
-from bdo_toolkit._protocol import BDOFrame, FlowKey, PacketContext
 from bdo_toolkit.raw import DEFAULT_RAW_EVENT_QUEUE_SIZE, LiveRawSession, replay_raw
 from bdo_toolkit import _tracked_capture as module
+from bdo_toolkit._captured_packets import CapturedPacket
 from bdo_toolkit import CaptureIntegrityError, LiveCaptureOptions
 from bdo_toolkit._capture_runtime import CaptureStats
 from test_agris_session import FakeCapture, wait_stopped
@@ -24,7 +24,7 @@ def write_capture(path, chunks, *, syn=True, server=SERVER, start=ISN + 1, paddi
     from scapy.all import Ether, IP, TCP, Padding, Raw, wrpcap
 
     def packet(seq, flags, data=b""):
-        p = Ether() / IP(src=server[0], dst=CLIENT[0]) / TCP(sport=server[1], dport=CLIENT[1], seq=seq, flags=flags)
+        p = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=server[0], dst=CLIENT[0]) / TCP(sport=server[1], dport=CLIENT[1], seq=seq, flags=flags)
         if data:
             p = p / Raw(data)
         if padding:
@@ -79,10 +79,22 @@ def test_ethernet_padding_is_not_stream_payload(tmp_path):
 
 
 def test_midstream_attach_skips_the_partial_first_message(tmp_path):
+    # The capture starts inside a message. Each later packet ends on a
+    # boundary, which proves the chain; the messages behind the cut one are
+    # then delivered too, because the proven part shows their headers again.
+    path = tmp_path / "capture.pcap"
+    write_capture(path, [b"\xff" * 7 + b"".join(MESSAGES), b"".join(MESSAGES), MESSAGES[0]], syn=False)
+    with replay_raw(path) as replay:
+        assert [r.message for r in replay] == MESSAGES + MESSAGES + MESSAGES[:1]
+
+
+def test_midstream_attach_with_nothing_after_it_delivers_nothing(tmp_path):
+    # One segment end is all the evidence there is: not enough for a chain
+    # that did not begin at the first byte.
     path = tmp_path / "capture.pcap"
     write_capture(path, [b"\xff" * 7 + b"".join(MESSAGES)], syn=False)
     with replay_raw(path) as replay:
-        assert [r.message for r in replay] == MESSAGES
+        assert list(replay) == []
 
 
 def test_only_requested_server_ports(tmp_path):
@@ -109,24 +121,29 @@ def test_missing_file_is_reported(tmp_path):
         list(replay_raw(tmp_path / "absent.pcap"))
 
 
-def live_frame(raw, index, at):
-    flow = FlowKey(SERVER[0], SERVER[1], CLIENT[0], CLIENT[1])
-    return BDOFrame(index, raw, PacketContext(at, flow, flow_generation=1), 1000 + index)
+def sniffed_packet(raw, index, at):
+    """One whole message as the capture delivers it: the bytes of one packet."""
+    from scapy.all import Ether, IP, TCP, Raw
+
+    seq = ISN + 1 + sum(len(m) for m in MESSAGES[:index])
+    built = (Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=SERVER[0], dst=CLIENT[0])
+             / TCP(sport=SERVER[1], dport=CLIENT[1], seq=seq, flags="PA") / Raw(raw))
+    return CapturedPacket(1, at, bytes(built))
 
 
 @pytest.fixture
 def fake(monkeypatch):
+    # Real packets through the real handler, so the same test covers both cores.
     class Capture(FakeCapture):
         def start(self):
             self.running = True
             for index, raw in enumerate(MESSAGES):
                 try:
-                    self.callback(live_frame(raw, index, 1.0 + index))
+                    self.callback(sniffed_packet(raw, index, 1.0 + index))
                 except BaseException as exc:
                     self.error = exc
                     break
     monkeypatch.setattr(module, "LivePacketCapture", lambda **kwargs: Capture(**kwargs))
-    monkeypatch.setattr(module, "make_packet_handler", lambda manager: manager.observe)
 
 
 def test_live_session_streams_messages(fake):
@@ -160,7 +177,7 @@ def write_tcp_capture(path, segments, *, pcapng=False):
     writer_type = PcapNgWriter if pcapng else PcapWriter
     with writer_type(str(path)) as writer:
         for index, (seq, flags, data) in enumerate(segments):
-            packet = (Ether() / IP(src=SERVER[0], dst=CLIENT[0])
+            packet = (Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=SERVER[0], dst=CLIENT[0])
                       / TCP(sport=SERVER[1], dport=CLIENT[1], seq=seq % (1 << 32), flags=flags))
             if data:
                 packet /= Raw(data)

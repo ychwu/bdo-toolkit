@@ -15,8 +15,9 @@ from _support.framing import (
 from _support.packets import feed_engine, make_item_engine
 
 from bdo_toolkit import EventFilter
-from bdo_toolkit._engine import PacketEngine
+from _support.packets import ItemEngine
 from bdo_toolkit._framing import (
+    FrameMessageDecoder,
     _declared_inventory_snapshot_record_deltas,
     _declared_storage_record_deltas,
 )
@@ -70,7 +71,7 @@ def test_runtime_derives_changed_batch_stride_from_records(saved_stride):
     """A single-record profile must decode a later batch and stale stride."""
     decoded: list = []
     spec = replace(_july17_storage_spec(), repeat_stride=saved_stride)
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -103,7 +104,7 @@ def test_declared_storage_batch_with_one_invalid_record_fails_closed(
     message[258 + offset : 258 + offset + len(invalid_value)] = invalid_value
     decoded: list = []
     spec = _july17_storage_spec()
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -123,7 +124,7 @@ def test_current_wrapper_cannot_fall_back_after_count_geometry_conflicts():
     message[16:18] = (3).to_bytes(2, "little")
     decoded: list = []
     spec = _july17_storage_spec()
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -156,7 +157,7 @@ def test_storage_profile_without_count_authority_fails_closed():
         single_record_message_length=261,
         default_context="Storage",
     )
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -200,7 +201,7 @@ def test_declared_count_decodes_arehaza_records_without_marker():
     """The first three real Arehaza item types do not carry the FF marker."""
     decoded: list = []
     spec = _july17_storage_spec()
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -242,7 +243,7 @@ def _august7_storage_wrapper(
 def test_august_storage_layout_decodes_dynamic_count_and_destination():
     decoded: list = []
     spec = _august7_storage_spec()
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(spec,),
         on_event=lambda event, raw: decoded.append(event),
@@ -257,6 +258,46 @@ def test_august_storage_layout_decodes_dynamic_count_and_destination():
     assert {event.storage_id for event in decoded} == {0x0020}
 
 
+def _whole_frame(message: bytes) -> BDOFrame:
+    flow = FlowKey("203.0.113.1", 8889, "198.51.100.2", 50000)
+    return BDOFrame(index=0, message=message, stream_sequence=1,
+                    context=PacketContext(timestamp=1000.0, flow=flow))
+
+
+@pytest.mark.parametrize("saved_stride", [None, 221])
+def test_whole_frame_decoder_gives_the_stream_scanner_records(saved_stride):
+    """One decision for both readers: same records from a whole frame."""
+    scanned: list = []
+    spec = replace(_july17_storage_spec(), repeat_stride=saved_stride)
+    engine = ItemEngine(server_ports=(8889,), event_specs=(spec,),
+                          on_event=lambda event, raw: scanned.append(event))
+    feed_engine(engine, 1, _july17_structural_batch())
+    engine.finish()
+    observed: list = []
+    decoder = FrameMessageDecoder((spec,), lambda *seen: observed.append(seen))
+
+    decoded = decoder.decode(_whole_frame(_july17_structural_batch()))
+
+    assert decoded and [replace(event, context=None) for event in decoded] == [
+        replace(event, context=None) for event in scanned
+    ]
+    assert len(observed) == 1 and "decoded" in observed[0]
+
+
+def test_whole_frame_decoder_never_reads_inside_a_frame():
+    spec = _august7_storage_spec()
+    decoder = FrameMessageDecoder((spec,))
+    wrapper = _august7_storage_wrapper()
+    outer = (len(wrapper) + 20).to_bytes(2, "little") + b"\x00\x77\x77" + bytes(15) + wrapper
+
+    assert [event.item_id for event in decoder.decode(_whole_frame(wrapper)) or ()] == [7003, 7004]
+    assert decoder.decode(_whole_frame(outer)) is None
+    # A length the layout does not accept is no target either.
+    short = bytearray(wrapper[:40])
+    short[:2] = (40).to_bytes(2, "little")
+    assert decoder.decode(_whole_frame(bytes(short))) is None
+
+
 @pytest.mark.parametrize("opcode", [0x1111, 0x2222])
 @pytest.mark.parametrize("event_filter", [None, EventFilter.activity(), EventFilter(event_types={"item_received", "loot_preview"})])
 @pytest.mark.parametrize("fragmented", [False, True])
@@ -269,7 +310,6 @@ def test_nested_activity_is_rejected_and_following_real_frame_survives(
     # Establish generic synchronization before fragmenting an unrelated frame.
     prefix = b"\x05\x00\x00\x77\x77"
     feed_collector(collector, prefix)
-    collector.engine.service_gaps(1001.0)
     outer = bytearray(180)
     outer[:5] = b"\xb4\x00\x00\x77\x77"
     nested = framing_message(opcode)
@@ -293,7 +333,6 @@ def test_nested_oversized_storage_header_cannot_delay_mob_receipts(fragmented):
         event_filter=EventFilter(event_types={"item_received"}, sources={"Mob Drop"}),
     )
     feed_collector(collector, b"\x05\x00\x00\x77\x77")
-    collector.engine.service_gaps(1001.0)
     outer = bytearray(180)
     outer[:5] = b"\xb4\x00\x00\x77\x77"
     outer[20:25] = b"\xff\xff\x00\x33\x33"
@@ -446,30 +485,6 @@ def test_short_same_opcode_activity_layout_is_not_a_storage_failure():
     assert collector.decoder_health.storage_status == "not_observed"
 
 
-@pytest.mark.parametrize("sequence", [100, 2**32 - 40, 2**32 + 100])
-def test_inventory_pair_recovery_uses_unwrapped_sequence_numbers(sequence):
-    collector = _EventCollector(server_ports=(8889,), opcode_profile=framing_profile())
-    message = bytearray(framing_message(0x2222))
-    message[12:16] = b"\x00" * 4
-    record = LootEvent(
-        label="INVENTORY_TRANSFER", opcode=0x2222, item_id=7003, quantity=1,
-        inventory_slot=None, source_context_candidate=b"\x00" * 4,
-        item_instance=(1).to_bytes(8, "little"), storage_instance=None,
-        message_length=96, default_context=None,
-        context=PacketContext(
-            timestamp=1000.0, flow=FlowKey("192.0.2.1", 8889, "192.0.2.2", 50000),
-            stream_start=sequence, flow_generation=1,
-        ),
-        stream_sequence=sequence, record_offset=32,
-    )
-    collector._handle_record(record, bytes(message))
-    assert list(collector.drain_events()) == []
-    collector._handle_record(replace(record, stream_sequence=sequence + 96), bytes(message))
-    assert [event.event_type for event in finish_collector(collector)] == [
-        "inventory_snapshot", "inventory_snapshot",
-    ]
-
-
 def _history_candidate(index, label):
     opcode = {
         "LOOT_PREVIEW": 0x1111,
@@ -496,74 +511,41 @@ def _history_candidate(index, label):
     return frame, record
 
 
-@pytest.mark.parametrize("label", [
-    "LOOT_PREVIEW", "INVENTORY_TRANSFER", "INVENTORY_TO_STORAGE",
-])
-def test_duplicate_boundaries_do_not_extend_record_acceptance(monkeypatch, label):
-    monkeypatch.setattr("bdo_toolkit.capture._TARGET_FRAME_HISTORY_LIMIT", 2)
+def test_a_message_position_is_delivered_once_within_a_bounded_history(monkeypatch):
+    monkeypatch.setattr("bdo_toolkit.capture._FRAME_HISTORY_LIMIT", 2)
     collector = _EventCollector(server_ports=(8889,), opcode_profile=framing_profile())
-    accepted = []
-    monkeypatch.setattr(
-        collector, "_handle_accepted_record",
-        lambda record, message: accepted.append(record),
-    )
-    candidates = [_history_candidate(index, label) for index in range(3)]
-    for index in (0, 1, 0, 2):
-        frame, _ = candidates[index]
-        collector._remember_generic_target_frame(frame)
-        if label == "INVENTORY_TO_STORAGE":
-            collector._observe_storage_message(
-                frame.opcode, frame.length, "decoded",
-                frame.context, frame.stream_sequence,
-            )
+    frames = [_history_candidate(index, "LOOT_PREVIEW")[0] for index in range(3)]
 
-    for frame, record in candidates:
-        collector._handle_record(record, frame.message)
-    assert accepted == [record for _, record in candidates[1:]]
+    seen = [collector._is_duplicate_frame(frames[index]) for index in (0, 1, 0, 2, 0)]
+
+    # The third is a repeat; after two newer positions the first is forgotten.
+    assert seen == [False, False, True, False, False]
+    assert collector.duplicate_frames == 1
+    assert len(collector._decoded_frames) == 2
+    reconnected = replace(frames[0], context=replace(frames[0].context, flow_generation=2))
+    assert not collector._is_duplicate_frame(reconnected)
 
 
-def test_loot_traffic_does_not_evict_inventory_snapshot_evidence(monkeypatch):
-    monkeypatch.setattr("bdo_toolkit.capture._TARGET_FRAME_HISTORY_LIMIT", 2)
+@pytest.mark.parametrize("label", ["LOOT_PREVIEW", "INVENTORY_TRANSFER"])
+def test_a_whole_message_needs_no_neighbour_to_be_accepted(label):
     collector = _EventCollector(server_ports=(8889,), opcode_profile=framing_profile())
-    inventory, record = _history_candidate(0, "INVENTORY_TRANSFER")
-    collector._remember_generic_target_frame(inventory)
-    for index in (1, 2):
-        loot, _ = _history_candidate(index, "LOOT_PREVIEW")
-        collector._remember_generic_target_frame(loot)
-    collector._handle_record(record, inventory.message)
+    frame, _ = _history_candidate(0, label)
+    feed_collector(collector, frame.message)
     assert [event.event_type for event in collector.drain_events()] == [
-        "inventory_snapshot",
+        "loot_preview" if label == "LOOT_PREVIEW" else "inventory_snapshot",
     ]
 
 
-def test_storage_acceptance_history_is_independent_of_boundary_history(monkeypatch):
-    monkeypatch.setattr("bdo_toolkit.capture._TARGET_FRAME_HISTORY_LIMIT", 2)
-    collector = _EventCollector(server_ports=(8889,), opcode_profile=framing_profile())
-    accepted = []
-    monkeypatch.setattr(
-        collector, "_handle_accepted_record",
-        lambda record, message: accepted.append(record),
+def test_storage_records_follow_only_an_observed_storage_message():
+    collector = _EventCollector(
+        server_ports=(8889,), opcode_profile=framing_profile(),
+        event_filter=EventFilter(event_types={"item_received"}),
     )
-    first, first_record = _history_candidate(0, "INVENTORY_TO_STORAGE")
-    collector._remember_generic_target_frame(first)
-    collector._observe_storage_message(
-        first.opcode, first.length, "decoded",
-        first.context, first.stream_sequence,
-    )
-    for index in (1, 2):
-        frame, record = _history_candidate(index, "INVENTORY_TO_STORAGE")
-        collector._remember_generic_target_frame(frame)
-        collector._handle_record(record, frame.message)
-    # A boundary alone cannot authorize a storage record, and observing new
-    # boundaries cannot evict an independently validated storage record.
-    collector._handle_record(first_record, first.message)
-    assert accepted == [first_record]
-    # The old boundary has expired even though its validation is still retained.
-    collector._observe_storage_message(
-        first.opcode, first.length, "decoded",
-        first.context, first.stream_sequence,
-    )
-    assert collector.decoder_health.storage_messages_observed == 1
+    frame, record = _history_candidate(0, "INVENTORY_TO_STORAGE")
+    # Receipts only: storage is neither requested nor tracked.
+    collector._handle_record(record, frame.message)
+    assert finish_collector(collector) == []
+    assert collector.decoder_health.storage_messages_observed == 0
 
 
 def _batch(*, quantity=1, quantity_offset=36):

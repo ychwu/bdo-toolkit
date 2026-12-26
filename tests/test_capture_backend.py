@@ -16,7 +16,7 @@ from fixture_paths import JULY17_OPCODE_PROFILE
 from bdo_toolkit._capture_backend import make_packet_handler
 from bdo_toolkit._capture_backend import iter_pcap_file
 from bdo_toolkit.capture import _EventCollector
-from bdo_toolkit._engine import PacketEngine
+from _support.packets import ItemEngine
 from bdo_toolkit._protocol import EventSpec
 
 
@@ -67,7 +67,7 @@ def _parsed_ether(packet: Ether) -> Ether:
 
 
 def _tcp_packet(*, flags: str = "A", sequence: int = 1000) -> Ether:
-    return Ether() / IP(src="203.0.113.10", dst="198.51.100.20") / TCP(
+    return Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src="203.0.113.10", dst="198.51.100.20") / TCP(
         sport=8889,
         dport=51000,
         seq=sequence,
@@ -153,7 +153,7 @@ def test_ipv4_and_tcp_options_are_included_in_header_lengths() -> None:
     consumer = RecordingConsumer()
     handler = make_packet_handler(consumer)
     packet = (
-        Ether()
+        Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
         / IP(
             src="203.0.113.10",
             dst="198.51.100.20",
@@ -194,7 +194,7 @@ def test_truncated_tcp_options_fail_closed() -> None:
     consumer = RecordingConsumer()
     handler = make_packet_handler(consumer)
     complete = bytes(
-        Ether()
+        Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
         / IP(src="203.0.113.10", dst="198.51.100.20")
         / TCP(
             sport=8889,
@@ -250,7 +250,7 @@ def test_first_ipv4_fragment_for_selected_flow_fails_visibly() -> None:
     consumer = RecordingConsumer()
     handler = make_packet_handler(consumer)
     packet = (
-        Ether()
+        Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
         / IP(src="203.0.113.10", dst="198.51.100.20", flags="MF")
         / TCP(sport=8889, dport=51000, flags="A")
     )
@@ -268,7 +268,7 @@ def test_non_initial_ipv4_fragments_without_tcp_header_are_ignored(
     consumer = RecordingConsumer()
     handler = make_packet_handler(consumer)
     packet = (
-        Ether()
+        Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
         / IP(
             src="203.0.113.10",
             dst="198.51.100.20",
@@ -288,7 +288,7 @@ def test_fragmented_unselected_tcp_flow_is_ignored() -> None:
     consumer = RecordingConsumer()
     handler = make_packet_handler(consumer)
     packet = (
-        Ether()
+        Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
         / IP(src="203.0.113.10", dst="198.51.100.20", flags="MF")
         / TCP(sport=80, dport=51000, flags="A")
     )
@@ -337,12 +337,12 @@ def test_ipv6_non_tcp_and_non_ip_packets_remain_out_of_scope() -> None:
     )
     handler(
         _parsed_ether(
-            Ether()
+            Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
             / IP(src="203.0.113.10", dst="198.51.100.20", proto=17)
             / Raw(load=b"udp-like")
         )
     )
-    handler(_parsed_ether(Ether() / ARP()))
+    handler(_parsed_ether(Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / ARP()))
 
     assert consumer.segments == []
 
@@ -366,7 +366,7 @@ def test_same_sequence_padding_ack_does_not_trim_following_payload() -> None:
 
 def test_padding_ack_cannot_poison_full_decoder_at_same_sequence() -> None:
     callbacks = []
-    engine = PacketEngine(
+    engine = ItemEngine(
         server_ports=(8889,),
         event_specs=(
             EventSpec(

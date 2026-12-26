@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from collections import deque
 from typing import Callable, Iterable, Optional
 
 from ._record_geometry import fields_fit_record, infer_repeat_stride, uniform_stride
@@ -326,17 +326,52 @@ def _configured_message_length_matches_spec(
     return extra_records_length >= 0 and extra_records_length % spec.repeat_stride == 0
 
 
-class FrameCollectorScanner:
-    """Collect generic length-framed BDO messages with midstream recovery.
+# One chain of length fields that has not been disproven, as a list.
+_POINTS = 0  # evidence so far
+_ORIGIN = 1  # where the chain began; never moves, so it says which is older
+_EVIDENCED = 2  # the first boundary from which the chain is proven, or -1
+_LAST = 3  # start of the chain's last frame
+_COUNTED = 4  # 1 if that frame's own header counted as evidence
+_HELD_FROM = 5  # the chain's first boundary whose bytes are still held
+_FRAMES = 6  # frames so far
+_BORN_AT_EDGE = 7  # 1 if the chain began at a segment edge
+_CONTESTED = 8  # the last boundary where it beat a chain that may be the stream's
+_BORN_SEGMENT = 9  # segments fed before the edge it began at
 
-    A live capture can attach in the middle of an established application
-    frame.  In that state the first two bytes are arbitrary payload, not a
-    trustworthy length.  Known target opcodes provide an immediate anchor;
-    opcode-free calibration instead waits for two consecutive complete frame
-    boundaries (or one exact standalone frame) before declaring sync.
+
+def _chain(position: int) -> list[int]:
+    return [0, position, -1, position, 0, position, 0, 0, 0, 0]
+
+
+def _chain_at_edge(position: int, segments: int) -> list[int]:
+    return [1, position, -1, position, 0, position, 0, 1, 0, segments]
+
+
+class FrameCollectorScanner:
+    """Collect length-framed BDO messages from one reassembled stream.
+
+    At a known message boundary every length field is trusted. When the
+    boundary is not known (the stream was joined inside a connection, or
+    bytes were lost) a length field alone proves nothing, so the scanner
+    follows every chain of length fields at once and delivers nothing until
+    one chain is proven. Two things count as evidence for a chain: one of
+    its boundaries falls on a TCP segment edge, or one of its frames carries
+    a flag and opcode this connection has already shown in a proven frame.
+    A chain with ``_PROOF_POINTS`` of them is proven, and so is one that
+    runs from the first byte after a start or gap to the end of one of the
+    first segments. The messages held so far are then delivered, each with the context of the segment that
+    completed it.
     """
 
-    _MAX_UNSYNCHRONIZED_BUFFER = MAX_TARGET_MESSAGE_LENGTH + 4
+    _PROOF_POINTS = 3
+    # A chain that began at a segment edge and meets another within this
+    # many segments is taken to have begun on a boundary.
+    _BIRTH_SEGMENTS = 4
+    # At a gap or the end of the connection no more evidence can arrive.
+    _FLUSH_POINTS = 2
+    # Unproven bytes held so that a chain proven late still has its messages.
+    _MAX_HELD_BYTES = 8 * 1024 * 1024
+    _MAX_HELD_SEGMENTS = 8192
 
     def __init__(
         self,
@@ -344,28 +379,49 @@ class FrameCollectorScanner:
         known_opcodes: Iterable[int] = (),
     ) -> None:
         self._callback = callback
+        # Opcodes counted as already seen on every connection.
         self._known_opcodes = frozenset(known_opcodes)
         self._buffer = bytearray()
         self._buffer_start_sequence: Optional[int] = None
         self._frame_index = 0
         self._synchronized = False
         self._framed_stream_start: Optional[int] = None
-        self._target_starts: list[int] = []
+        # Headers of proven frames: flag << 16 | opcode.
+        self._seen: set[int] = set()
+        # The search for a boundary. Offsets count stream bytes this scanner
+        # was fed and never go back; ``_base`` is the offset of ``_buffer[0]``.
+        self._base = 0
+        self._position = 0
+        self._resume = 0
+        self._at_segment_start = True
+        # Offset of the first byte after a start or gap, while the search
+        # that began there goes on; segments searched so far.
+        self._first_byte = -1
+        self._segments = 0
+        # Boundary -> the best chain that ends a frame there.
+        self._chains: dict[int, list[int]] = {}
+        self._segment_ends: deque[tuple[int, PacketContext]] = deque()
 
     def reset(self) -> None:
+        """Bytes were lost: deliver what is proven enough, then start over."""
+        self._flush()
+        self._base += len(self._buffer)
         self._buffer.clear()
         self._buffer_start_sequence = None
         self._synchronized = False
         self._framed_stream_start = None
-        self._target_starts.clear()
+        self._restart_search()
+        self._at_segment_start = True
 
-    def crosses_target_boundary(self, start: int, end: int) -> bool:
-        """Does this candidate straddle a target framed during the current feed?"""
-        if self._framed_stream_start is None or start < self._framed_stream_start:
-            # A midstream anchor cannot disprove an earlier unframed prefix.
-            return False
-        index = bisect_right(self._target_starts, start)
-        return index < len(self._target_starts) and self._target_starts[index] < end
+    def finish(self) -> None:
+        """The connection is over: no more evidence will arrive."""
+        self.reset()
+
+    def start_at_boundary(self) -> None:
+        """The next byte fed is the first of the connection (a SYN was seen)."""
+        if not self._buffer:
+            self._synchronized = True
+            self._at_segment_start = False
 
     def can_anchor_at_start(self, data: bytes) -> bool:
         """Return whether byte zero is an evidence-backed frame boundary."""
@@ -390,571 +446,610 @@ class FrameCollectorScanner:
         )
 
     def feed(self, data: bytes, context: PacketContext) -> None:
-        self._target_starts.clear()
         if not data:
             return
         if not self._buffer:
             self._buffer_start_sequence = context.stream_start
+        if self._at_segment_start:
+            # The first byte after a gap or a midstream start begins a segment.
+            self._at_segment_start = False
+            start = self._base + len(self._buffer)
+            self._first_byte = start
+            self._chains[start] = _chain_at_edge(start, self._segments)
         self._buffer.extend(data)
-        self._scan(context, remember_targets=bool(self._known_opcodes))
+        if self._synchronized:
+            self._scan(context)
+        else:
+            self._search(context)
 
     def scan_standalone(self, data: bytes, context: PacketContext) -> None:
+        """Frame retransmitted bytes from before the first byte in the stream.
+
+        They are judged as a stream of their own that ends at once: one
+        segment, delivered if a chain fills it exactly or has the evidence
+        ``_flush`` asks for.
+        """
         if not data:
             return
-        if (
-            self._framed_stream_start is not None
-            and context.stream_start is not None
-        ):
-            # Reassembly calls this only for already-delivered overlap bytes.
-            # They must not acquire new boundaries when a retransmission cuts
-            # into an outer frame. Only an earlier, previously unframed prefix
-            # is eligible for independent recovery.
-            prefix_length = self._framed_stream_start - context.stream_start
+        # Bytes the stream already holds must not gain new boundaries when a
+        # retransmission cuts into an outer frame: neither framed bytes nor
+        # held ones. Only an earlier prefix can be recovered by itself.
+        stream_start = self._framed_stream_start
+        if stream_start is None and self._buffer:
+            stream_start = self._buffer_start_sequence
+        if stream_start is not None and context.stream_start is not None:
+            prefix_length = stream_start - context.stream_start
             if prefix_length <= 0:
                 return
             data = data[:prefix_length]
-        saved_buffer = self._buffer
-        saved_buffer_start_sequence = self._buffer_start_sequence
-        saved_synchronized = self._synchronized
-        saved_framed_stream_start = self._framed_stream_start
-        self._buffer = bytearray(data)
-        self._buffer_start_sequence = context.stream_start
-        self._synchronized = False
-        try:
-            self._scan(context)
-        finally:
-            self._buffer = saved_buffer
-            self._buffer_start_sequence = saved_buffer_start_sequence
-            self._synchronized = saved_synchronized
-            self._framed_stream_start = saved_framed_stream_start
+        probe = FrameCollectorScanner(self._callback, self._known_opcodes)
+        probe._seen = self._seen
+        probe._frame_index = self._frame_index
+        probe.feed(bytes(data), context)
+        probe.finish()
+        self._frame_index = probe._frame_index
 
     def _discard_prefix(self, byte_count: int) -> None:
         if byte_count <= 0:
             return
         del self._buffer[:byte_count]
+        self._base += byte_count
         if self._buffer_start_sequence is not None:
             self._buffer_start_sequence += byte_count
         if not self._buffer:
             self._buffer_start_sequence = None
 
-    def _scan(self, context: PacketContext, *, remember_targets: bool = False) -> None:
-        while len(self._buffer) >= 5:
-            if not self._synchronized:
-                candidate_start = self._find_synchronization_candidate()
-                if candidate_start is None:
-                    self._bound_unsynchronized_buffer()
-                    return
-                if candidate_start:
-                    self._discard_prefix(candidate_start)
-                self._synchronized = True
-                if self._framed_stream_start is None:
-                    self._framed_stream_start = self._buffer_start_sequence
+    def _restart_search(self) -> None:
+        self._chains.clear()
+        self._segment_ends.clear()
+        self._position = self._resume = self._base
+        self._first_byte = -1
 
-            message_length = int.from_bytes(self._buffer[0:2], "little")
-            if not 5 <= message_length <= MAX_TARGET_MESSAGE_LENGTH:
+    def _emit(self, length: int, context: PacketContext) -> None:
+        buffer = self._buffer
+        frame = BDOFrame(
+            index=self._frame_index,
+            message=bytes(buffer[:length]),
+            context=context,
+            stream_sequence=self._buffer_start_sequence,
+        )
+        self._frame_index += 1
+        self._seen.add(buffer[2] << 16 | buffer[4] << 8 | buffer[3])
+        if self._framed_stream_start is None:
+            self._framed_stream_start = self._buffer_start_sequence
+        self._callback(frame)
+
+    def _scan(self, context: PacketContext) -> None:
+        """Frame from a proven boundary."""
+        buffer = self._buffer
+        while len(buffer) >= 5:
+            length = buffer[0] | buffer[1] << 8
+            if length < 5:
+                # No message is this short, so the boundary was lost. Look
+                # again from the next byte, with nothing taken on trust.
                 self._synchronized = False
                 self._discard_prefix(1)
-                continue
-
-            if message_length > len(self._buffer):
-                # Fragmentation is normal after a boundary has been proven.
-                # Do not reinterpret item bytes inside this incomplete frame
-                # as a later opcode anchor; FlowManager.reset() explicitly
-                # drops synchronization after a real TCP gap.
+                self._restart_search()
+                self._search(context)
                 return
+            if length > len(buffer):
+                # Fragmentation is normal after a boundary has been proven.
+                # Bytes inside this incomplete frame are never read as a
+                # header; only a gap or an impossible length ends the trust.
+                return
+            self._emit(length, context)
+            self._discard_prefix(length)
 
-            message = bytes(self._buffer[:message_length])
-            frame = BDOFrame(
-                index=self._frame_index,
-                message=message,
-                context=context,
-                stream_sequence=self._buffer_start_sequence,
+    def _search(self, context: PacketContext) -> None:
+        """Follow every chain of length fields through the new bytes."""
+        buffer, chains = self._buffer, self._chains
+        seen, hints = self._seen, self._known_opcodes
+        base = self._base
+        end = base + len(buffer)
+        self._segment_ends.append((end, context))
+        self._segments += 1
+        position = self._position
+        proof = self._PROOF_POINTS
+        early = self._resume + MAX_TARGET_MESSAGE_LENGTH
+        last_header = end - 5
+        while position <= last_header:
+            index = position - base
+            length = buffer[index] | buffer[index + 1] << 8
+            if length < 5:
+                # No chain continues here, and none starts.
+                chains.pop(position, None)
+                position += 1
+                continue
+            chain = chains.pop(position, None)
+            if chain is None:
+                chain = _chain(position)
+            else:
+                chain[_LAST] = position
+                chain[_COUNTED] = 0
+            chain[_FRAMES] += 1
+            opcode = buffer[index + 3] | buffer[index + 4] << 8
+            if (buffer[index + 2] << 16 | opcode) in seen or opcode in hints:
+                chain[_POINTS] += 1
+                chain[_COUNTED] = 1
+                if chain[_EVIDENCED] < 0:
+                    chain[_EVIDENCED] = position
+                if chain[_POINTS] >= proof:
+                    self._commit(chain, position)
+                    self._scan(context)
+                    return
+            target = position + length
+            other = chains.get(target)
+            if other is None:
+                chains[target] = chain
+            else:
+                chains[target] = self._meeting(chain, other, target, early)
+            position += 1
+        self._position = position
+        # This segment ends here: evidence for a chain with a boundary here.
+        chain = chains.get(end)
+        if chain is None:
+            chains[end] = _chain_at_edge(end, self._segments)
+        else:
+            # A chain from a false start rarely meets a segment edge, and
+            # then mostly far on. One that began at an edge and meets
+            # another this soon began on a boundary.
+            since_birth = self._segments - chain[_BORN_SEGMENT]
+            near = (
+                chain[_BORN_AT_EDGE]
+                and chain[_EVIDENCED] < 0
+                and since_birth <= self._BIRTH_SEGMENTS
             )
-            self._frame_index += 1
-            if (
-                remember_targets
-                and frame.stream_sequence is not None
-                and frame.flag == 0
-                and frame.opcode in self._known_opcodes
+            chain[_POINTS] += 1
+            chain[_LAST] = end
+            chain[_COUNTED] = 0
+            if chain[_EVIDENCED] < 0:
+                chain[_EVIDENCED] = chain[_ORIGIN] if near else end
+            if chain[_POINTS] >= proof or (
+                # From the first byte after a start or gap: no other chain
+                # had that edge, so the one meeting is enough.
+                near and chain[_ORIGIN] == self._first_byte
             ):
-                self._target_starts.append(frame.stream_sequence)
-            self._callback(frame)
-            self._discard_prefix(message_length)
+                del chains[end]
+                self._commit(chain, end)
+                return
+        self._bound_held_bytes()
 
-    def _find_synchronization_candidate(
-        self,
-        *,
-        start_at: int = 0,
-    ) -> Optional[int]:
-        """Return the earliest defensible frame boundary in the buffer."""
-        limit = len(self._buffer) - 4
-        for start in range(start_at, max(start_at, limit)):
-            first_length = int.from_bytes(self._buffer[start : start + 2], "little")
-            if not 5 <= first_length <= MAX_TARGET_MESSAGE_LENGTH:
+    @staticmethod
+    def _meeting(
+        chain: list[int], other: list[int], target: int, early: int
+    ) -> list[int]:
+        """Two frames end at ``target``: which chain goes on from there?
+
+        At most one is the stream's. Two more points of evidence decide it;
+        one point is too often chance. Otherwise the chain that began
+        earlier wins: a run of nested records begins inside the message
+        that holds it. The exception is a chain that began inside a cut
+        message, before the stream's own could: of two chains that began
+        within one maximum message of where the search started, neither
+        inside the other's last frame, one with over twice the frames wins.
+        Evidence here is what a chain had before this frame, less the edge
+        it began at. The winner keeps the better score.
+        """
+        mine = chain[_POINTS] - chain[_COUNTED] - chain[_BORN_AT_EDGE]
+        theirs = other[_POINTS] - other[_COUNTED] - other[_BORN_AT_EDGE]
+        older, younger = (chain, other) if chain[_ORIGIN] < other[_ORIGIN] else (other, chain)
+        # A chain that began inside the older one's last frame may be a run
+        # of records in that message.
+        nested = younger[_ORIGIN] > older[_LAST]
+        if mine - theirs >= 2 or theirs - mine >= 2:
+            winner = chain if mine > theirs else other
+            doubt = not nested
+        elif (
+            not nested
+            and younger[_ORIGIN] <= early
+            and younger[_FRAMES] >= 2 * older[_FRAMES] + 2
+        ):
+            winner = younger
+            doubt = False
+        else:
+            winner = older
+            doubt = not nested and older[_FRAMES] < 2 * younger[_FRAMES] + 2
+        loser = other if winner is chain else chain
+        if loser[_POINTS] > winner[_POINTS]:
+            winner[_POINTS] = loser[_POINTS]
+        if doubt and loser[_ORIGIN] <= early:
+            # The loser is old enough to be the stream's own and was not
+            # clearly outnumbered: what the winner held before this
+            # boundary is in doubt.
+            winner[_CONTESTED] = target
+        return winner
+
+    def _commit(self, chain: list[int], boundary: int) -> None:
+        """Deliver the proven chain's held messages and frame on from ``boundary``.
+
+        The chain is proven from its first evidence on. So is any part more
+        than one maximum message after the point where the search began and
+        after the last boundary where it beat a chain that may have been the
+        stream's own: a chain that began inside a cut message has met the
+        stream's own by then. Earlier held messages are delivered only as
+        far back as each carries a flag and opcode the proven part, or the
+        connection before it, also shows; the first one that does not ends
+        it.
+        """
+        evidenced, held_from = chain[_EVIDENCED], chain[_HELD_FROM]
+        buffer, ends = self._buffer, self._segment_ends
+        seen, hints = self._seen, self._known_opcodes
+        if held_from < self._base:
+            held_from = boundary
+        self._discard_prefix(held_from - self._base)
+        base = self._base
+        proven_from = max(chain[_CONTESTED], self._resume + MAX_TARGET_MESSAGE_LENGTH)
+        if 0 <= evidenced < proven_from:
+            proven_from = evidenced
+        unproven: list[tuple[int, int, int]] = []
+        shown: set[int] = set()
+        position = base
+        while position < boundary:
+            index = position - base
+            length = buffer[index] | buffer[index + 1] << 8
+            header = buffer[index + 2] << 16 | buffer[index + 4] << 8 | buffer[index + 3]
+            if position < proven_from:
+                unproven.append((position, length, header))
+            else:
+                shown.add(header)
+            position += length
+        deliver_from = base
+        for position, length, header in unproven:
+            if not (header in shown or header in seen or header & 0xFFFF in hints):
+                deliver_from = position + length
+        while self._base < boundary:
+            position = self._base
+            length = buffer[0] | buffer[1] << 8
+            if position >= deliver_from:
+                finished = position + length
+                while ends[0][0] < finished:
+                    ends.popleft()
+                self._emit(length, ends[0][1])
+            self._discard_prefix(length)
+        self._synchronized = True
+        self._restart_search()
+
+    def _flush(self) -> None:
+        """Deliver the best unproven chain if two things speak for it."""
+        if self._synchronized or not self._buffer:
+            return
+        end = self._base + len(self._buffer)
+        best: Optional[tuple[list[int], int]] = None
+        for target, chain in self._chains.items():
+            boundary = target if target <= end else chain[_LAST]
+            if chain[_POINTS] < self._FLUSH_POINTS or chain[_HELD_FROM] >= boundary:
                 continue
-            first_end = start + first_length
-            if first_end > len(self._buffer):
+            if best is None or (chain[_POINTS], -chain[_ORIGIN]) > (
+                best[0][_POINTS],
+                -best[0][_ORIGIN],
+            ):
+                best = (chain, boundary)
+        if best is not None:
+            self._commit(*best)
+            self._synchronized = False
+
+    def _bound_held_bytes(self) -> None:
+        """Keep the held bytes and segments within their limits."""
+        buffer, ends = self._buffer, self._segment_ends
+        drop = len(buffer) - self._MAX_HELD_BYTES
+        if drop <= MAX_TARGET_MESSAGE_LENGTH:
+            drop = 0
+        if len(ends) > self._MAX_HELD_SEGMENTS + 512:
+            oldest_kept = ends[len(ends) - self._MAX_HELD_SEGMENTS - 1][0]
+            drop = max(drop, oldest_kept - self._base)
+        if drop <= 0:
+            return
+        base = self._base
+        new_base = base + drop
+        for target, chain in self._chains.items():
+            # A chain that began in the bytes now dropped keeps its messages
+            # from its first boundary that is still held.
+            at = chain[_HELD_FROM]
+            if at >= new_base:
                 continue
+            last = chain[_LAST]
+            while at < new_base and at < last:
+                index = at - base
+                at += buffer[index] | buffer[index + 1] << 8
+            chain[_HELD_FROM] = at if at >= new_base else target
+        self._discard_prefix(drop)
+        while ends and ends[0][0] <= new_base:
+            ends.popleft()
 
-            opcode = int.from_bytes(self._buffer[start + 3 : start + 5], "little")
-            if opcode in self._known_opcodes:
-                return start
 
-            # Preserve exact standalone/single-frame collection when capture
-            # begins at a real boundary.  A candidate found after discarded
-            # prefix bytes still needs stronger evidence.
-            if start == 0 and first_end == len(self._buffer):
-                return start
+def _message_length_matches_spec(spec: EventSpec, message_length: int) -> bool:
+    # A structurally self-validating transfer may carry a stride that was
+    # absent from a single-record calibration or changed after a patch.
+    # Let the complete message reach the structural validator.
+    if _supports_structural_record_scan(spec):
+        return True
+    return _configured_message_length_matches_spec(spec, message_length)
 
-            if first_end + 5 <= len(self._buffer):
-                second_length = int.from_bytes(
-                    self._buffer[first_end : first_end + 2], "little"
-                )
-                if (
-                    5 <= second_length <= MAX_TARGET_MESSAGE_LENGTH
-                    and first_end + second_length <= len(self._buffer)
-                ):
-                    return start
+
+def _decode_candidates(
+    candidates: tuple[EventSpec, ...],
+    message: bytes,
+    context: PacketContext,
+    stream_sequence: Optional[int],
+    message_observer: Optional[MessageObserver],
+) -> Optional[list[LootEvent]]:
+    """Decode one complete message that these layouts all claim.
+
+    Returns the records of the one layout that proves its geometry, or None
+    when none or more than one does. A storage layout among the candidates
+    is reported to ``message_observer`` as decoded or rejected.
+    """
+    valid_decodes: list[tuple[EventSpec, list[LootEvent]]] = []
+    for spec in candidates:
+        source_context_candidate = None
+        if spec.source_context_offset is not None:
+            source_context_end = spec.source_context_offset + 4
+            source_context_candidate = bytes(
+                message[spec.source_context_offset : source_context_end]
+            )
+
+        decoded_events = _decode_events_from_message(
+            spec=spec,
+            message=message,
+            source_context_candidate=source_context_candidate,
+            context=context,
+            stream_sequence=stream_sequence,
+        )
+        if decoded_events is not None:
+            valid_decodes.append((spec, decoded_events))
+
+    storage_candidate = next(
+        (spec for spec in candidates if spec.label == "INVENTORY_TO_STORAGE"),
+        None,
+    )
+    if storage_candidate is not None and message_observer is not None:
+        storage_decodes = tuple(
+            decoded
+            for decoded in valid_decodes
+            if decoded[0].label == "INVENTORY_TO_STORAGE" and decoded[1]
+        )
+        # A different same-opcode layout that validates uniquely is not
+        # a rejected storage wrapper. It belongs to that other family.
+        if not (valid_decodes and not storage_decodes):
+            decoded_storage = (
+                storage_decodes[0]
+                if len(valid_decodes) == 1 and len(storage_decodes) == 1
+                else None
+            )
+            message_observer(
+                storage_candidate.opcode,
+                len(message),
+                "decoded" if decoded_storage is not None else "rejected",
+                context,
+                stream_sequence,
+            )
+
+    if len(valid_decodes) != 1:
         return None
-
-    def _bound_unsynchronized_buffer(self) -> None:
-        """Retain at most one maximum frame plus a split header."""
-        excess = len(self._buffer) - self._MAX_UNSYNCHRONIZED_BUFFER
-        if excess > 0:
-            self._discard_prefix(excess)
+    return valid_decodes[0][1]
 
 
-class TargetMessageScanner:
-    """Find target BDO messages in a contiguous application byte stream."""
+class FrameMessageDecoder:
+    """Decode target messages from whole frames of the one framer.
+
+    A frame is a candidate when its flag byte and opcode are a layout's
+    signature and its length is one that layout accepts. Nothing inside a
+    frame is searched, so a nested signature is never a message.
+    """
 
     def __init__(
         self,
-        callback: EventCallback,
         event_specs: Iterable[EventSpec],
         message_observer: Optional[MessageObserver] = None,
     ) -> None:
-        self._buffer = bytearray()
-        self._buffer_start_sequence: Optional[int] = None
-        self._callback = callback
         self._message_observer = message_observer
-        signature_groups: dict[bytes, list[EventSpec]] = {}
+        groups: dict[bytes, list[EventSpec]] = {}
         for spec in event_specs:
-            signature_groups.setdefault(spec.signature, []).append(spec)
-        self._signature_groups = tuple(
-            (signature, tuple(specs))
-            for signature, specs in signature_groups.items()
+            groups.setdefault(spec.signature, []).append(spec)
+        self._groups = {signature: tuple(specs) for signature, specs in groups.items()}
+
+    def decode(self, frame: BDOFrame) -> Optional[list[LootEvent]]:
+        """The frame's records; None when it is no target or does not decode."""
+        message = frame.message
+        specs = self._groups.get(message[2:5])
+        if specs is None:
+            return None
+        length = len(message)
+        candidates = tuple(
+            spec
+            for spec in specs
+            if spec.min_message_length <= length <= MAX_TARGET_MESSAGE_LENGTH
+            and _message_length_matches_spec(spec, length)
+        )
+        if not candidates:
+            return None
+        return _decode_candidates(
+            candidates, message, frame.context, frame.stream_sequence, self._message_observer
         )
 
-    def reset(self) -> None:
-        self._buffer.clear()
-        self._buffer_start_sequence = None
 
-    def can_anchor_at_start(self, data: bytes) -> bool:
-        """Return whether the bytes contain a configured recovery header."""
-        if len(data) < 5:
-            return False
-        for signature, specs in self._signature_groups:
-            signature_at = data.find(signature, 2)
-            while signature_at >= 0:
-                message_start = signature_at - 2
-                message_length = int.from_bytes(
-                    data[message_start:signature_at], "little"
+def _decode_events_from_message(
+    *,
+    spec: EventSpec,
+    message: bytes,
+    source_context_candidate: Optional[bytes],
+    context: PacketContext,
+    stream_sequence: Optional[int],
+) -> Optional[list[LootEvent]]:
+    is_inventory_snapshot = (
+        spec.label == "INVENTORY_TRANSFER"
+        and source_context_candidate == CHARACTER_LOAD_CONTEXT
+    )
+    quantity_bytes = (
+        _INVENTORY_SNAPSHOT_QUANTITY_BYTES
+        if is_inventory_snapshot
+        else _TRANSFER_QUANTITY_BYTES
+    )
+    declared_storage_deltas = (
+        _declared_storage_record_deltas(spec, message)
+        if spec.label == "INVENTORY_TO_STORAGE"
+        else None
+    )
+
+    if is_inventory_snapshot:
+        # Character-load frames are all-or-nothing.  They may resemble a
+        # normal transfer record, but must never fall back to record-one
+        # or marker scanning when their declared layout is malformed.
+        snapshot_deltas = _declared_inventory_snapshot_record_deltas(
+            spec,
+            message,
+        )
+        if snapshot_deltas is None:
+            return None
+        candidate_deltas = snapshot_deltas
+    else:
+        structural_deltas = _structural_record_deltas(
+            spec,
+            message,
+            declared_storage_deltas,
+        )
+        if structural_deltas is not None:
+            candidate_deltas = structural_deltas
+        else:
+            # None means this layout cannot use structural validation.
+            # A supported layout that fails it returns [] and must never
+            # reach this weaker configured-stride decoder. _scan already
+            # proved the configured length for these layouts.
+            candidate_deltas = []
+            offset_delta = 0
+            while True:
+                required_end = max(
+                    spec.item_offset + offset_delta + 4,
+                    spec.quantity_offset
+                    + offset_delta
+                    + _TRANSFER_QUANTITY_BYTES,
                 )
-                for spec in specs:
-                    if not (
-                        spec.min_message_length
-                        <= message_length
-                        <= MAX_TARGET_MESSAGE_LENGTH
-                    ):
-                        continue
-                    if self._message_length_matches_spec(spec, message_length):
-                        return True
-                signature_at = data.find(signature, signature_at + 1)
-        return False
-
-    def feed(
-        self, data: bytes, context: PacketContext,
-        *, framing: Optional[FrameCollectorScanner] = None,
-    ) -> None:
-        if not data:
-            return
-        if not self._buffer:
-            self._buffer_start_sequence = context.stream_start
-        self._buffer.extend(data)
-        self._scan(context, framing=framing)
-
-    def scan_standalone(self, data: bytes, context: PacketContext) -> None:
-        if not data:
-            return
-        saved_buffer = self._buffer
-        saved_buffer_start_sequence = self._buffer_start_sequence
-        self._buffer = bytearray(data)
-        self._buffer_start_sequence = context.stream_start
-        try:
-            self._scan(context)
-        finally:
-            self._buffer = saved_buffer
-            self._buffer_start_sequence = saved_buffer_start_sequence
-
-    def _discard_prefix(self, byte_count: int) -> None:
-        if byte_count <= 0:
-            return
-        del self._buffer[:byte_count]
-        if self._buffer_start_sequence is not None:
-            self._buffer_start_sequence += byte_count
-        if not self._buffer:
-            self._buffer_start_sequence = None
-
-    def _scan(
-        self, context: PacketContext, *, framing: Optional[FrameCollectorScanner] = None,
-    ) -> None:
-        while True:
-            complete_candidates: list[tuple[int, int, EventSpec]] = []
-            incomplete_candidate: Optional[tuple[int, int, EventSpec]] = None
-
-            # Search all known opcode signatures. A signature begins at header
-            # byte 2, so the two bytes immediately before it are the length.
-            for signature, specs in self._signature_groups:
-                search_at = 0
-                while True:
-                    signature_at = self._buffer.find(signature, search_at)
-                    if signature_at < 0:
-                        break
-                    search_at = signature_at + 1
-
-                    message_start = signature_at - 2
-                    if message_start < 0:
-                        continue
-
-                    message_length = int.from_bytes(
-                        self._buffer[message_start : message_start + 2], "little"
+                if spec.inventory_slot_offset is not None:
+                    required_end = max(
+                        required_end,
+                        spec.inventory_slot_offset + offset_delta + 1,
                     )
-                    # An opcode-shaped payload can claim bytes belonging to
-                    # later top-level targets. Waiting for it would timestamp
-                    # those targets on a later feed and lose their boundary proof.
-                    if framing is not None and self._buffer_start_sequence is not None:
-                        start = self._buffer_start_sequence + message_start
-                        if framing.crosses_target_boundary(start, start + message_length):
-                            continue
-                    for spec in specs:
-                        if not (
-                            spec.min_message_length
-                            <= message_length
-                            <= MAX_TARGET_MESSAGE_LENGTH
-                        ):
-                            continue
-                        if not self._message_length_matches_spec(
-                            spec, message_length
-                        ):
-                            continue
+                if spec.item_instance_offset is not None:
+                    required_end = max(
+                        required_end,
+                        spec.item_instance_offset + offset_delta + 8,
+                    )
+                if spec.storage_instance_offset is not None:
+                    required_end = max(
+                        required_end,
+                        spec.storage_instance_offset + offset_delta + 8,
+                    )
+                if required_end > len(message):
+                    break
+                candidate_deltas.append(offset_delta)
+                if spec.repeat_stride is None:
+                    break
+                offset_delta += spec.repeat_stride
 
-                        candidate = (message_start, message_length, spec)
-                        if message_start + message_length <= len(self._buffer):
-                            if (
-                                not complete_candidates
-                                or message_start < complete_candidates[0][0]
-                            ):
-                                complete_candidates = [candidate]
-                            elif message_start == complete_candidates[0][0]:
-                                complete_candidates.append(candidate)
-                        elif (
-                            incomplete_candidate is None
-                            or message_start < incomplete_candidate[0]
-                        ):
-                            incomplete_candidate = candidate
-
-            if not complete_candidates:
-                if incomplete_candidate is not None:
-                    # Retain the incomplete target frame and wait for more TCP
-                    # bytes. Bytes before it cannot be part of that frame.
-                    message_start = incomplete_candidate[0]
-                    if message_start:
-                        self._discard_prefix(message_start)
-                else:
-                    # Retain enough trailing bytes to catch a five-byte header
-                    # split across the next TCP segment.
-                    if len(self._buffer) > 4:
-                        self._discard_prefix(len(self._buffer) - 4)
-                return
-
-            # An earlier incomplete frame may contain a later complete-looking
-            # signature in its payload.  Preserve it until its declared bytes
-            # arrive instead of skipping ahead and decoding the nested bytes.
-            if (
-                incomplete_candidate is not None
-                and incomplete_candidate[0] < complete_candidates[0][0]
-            ):
-                message_start = incomplete_candidate[0]
-                if message_start:
-                    self._discard_prefix(message_start)
-                return
-
-            message_start, message_length, _ = complete_candidates[0]
-            message_end = message_start + message_length
-            message = bytes(self._buffer[message_start:message_end])
-            stream_sequence = (
-                self._buffer_start_sequence + message_start
-                if self._buffer_start_sequence is not None
-                else None
+    records: list[tuple[int, int]] = []
+    for offset_delta in candidate_deltas:
+        item_offset = spec.item_offset + offset_delta
+        quantity_offset = spec.quantity_offset + offset_delta
+        required_end = max(
+            item_offset + 4,
+            quantity_offset + quantity_bytes,
+        )
+        if spec.inventory_slot_offset is not None:
+            required_end = max(
+                required_end, spec.inventory_slot_offset + offset_delta + 1
             )
-
-            valid_decodes: list[tuple[EventSpec, list[LootEvent]]] = []
-            for _, _, spec in complete_candidates:
-                source_context_candidate = None
-                if spec.source_context_offset is not None:
-                    source_context_end = (
-                        spec.source_context_offset + 4
-                    )
-                    source_context_candidate = bytes(
-                        message[spec.source_context_offset : source_context_end]
-                    )
-
-                decoded_events = self._decode_events_from_message(
-                    spec=spec,
-                    message=message,
-                    source_context_candidate=source_context_candidate,
-                    context=context,
-                    stream_sequence=stream_sequence,
-                )
-                if decoded_events is not None:
-                    valid_decodes.append((spec, decoded_events))
-
-            storage_candidate = next(
-                (
-                    spec
-                    for _, _, spec in complete_candidates
-                    if spec.label == "INVENTORY_TO_STORAGE"
-                ),
-                None,
+        if spec.item_instance_offset is not None:
+            required_end = max(
+                required_end, spec.item_instance_offset + offset_delta + 8
             )
-            if storage_candidate is not None and self._message_observer is not None:
-                storage_decodes = tuple(
-                    decoded
-                    for decoded in valid_decodes
-                    if decoded[0].label == "INVENTORY_TO_STORAGE" and decoded[1]
-                )
-                # A different same-opcode layout that validates uniquely is not
-                # a rejected storage wrapper. It belongs to that other family.
-                if not (valid_decodes and not storage_decodes):
-                    decoded_storage = (
-                        storage_decodes[0]
-                        if len(valid_decodes) == 1 and len(storage_decodes) == 1
-                        else None
-                    )
-                    self._message_observer(
-                        storage_candidate.opcode,
-                        message_length,
-                        "decoded" if decoded_storage is not None else "rejected",
-                        context,
-                        stream_sequence,
-                    )
+        if spec.storage_instance_offset is not None:
+            required_end = max(
+                required_end, spec.storage_instance_offset + offset_delta + 8
+            )
+        if required_end > len(message):
+            continue
+        records.append((offset_delta, item_offset))
 
-            # Same-opcode layouts are alternatives, not an order-dependent
-            # fallback list.  Decode only when exactly one layout proves its
-            # geometry; reject both malformed and genuinely ambiguous frames.
-            if len(valid_decodes) != 1:
-                self._discard_prefix(message_start + 1)
-                continue
+    storage_id: Optional[int] = None
+    if spec.label == "INVENTORY_TO_STORAGE" and records:
+        if (
+            spec.source_context_offset is not None
+            and source_context_candidate is not None
+            and len(source_context_candidate) == 4
+        ):
+            # Calibration owns this column. Runtime never scans for a
+            # known-looking town key: an incomplete profile stays
+            # unresolved, and a new numeric ID stays attached to its true
+            # field for an explicit registry diagnostic.
+            storage_id = int.from_bytes(source_context_candidate, "little")
+        # Framing proves records and destination only.  Operation semantics
+        # are stateful: decrement evidence proves manual live activity,
+        # the shared-token companion chain proves worker live activity,
+        # and a hydration cohort proves snapshot state.  No patch-specific
+        # mode or token byte is consulted here, so every storage record
+        # leaves the decoder neutral.
 
-            for event in valid_decodes[0][1]:
-                self._callback(event, message)
-
-            # Consume through the end of the decoded message and continue in
-            # case another target message is already buffered.
-            self._discard_prefix(message_end)
-
-    @staticmethod
-    def _message_length_matches_spec(spec: EventSpec, message_length: int) -> bool:
-        # A structurally self-validating transfer may carry a stride that was
-        # absent from a single-record calibration or changed after a patch.
-        # Let the complete message reach the structural validator below.
-        if _supports_structural_record_scan(spec):
-            return True
-        return _configured_message_length_matches_spec(spec, message_length)
-
-    def _decode_events_from_message(
-        self,
-        *,
-        spec: EventSpec,
-        message: bytes,
-        source_context_candidate: Optional[bytes],
-        context: PacketContext,
-        stream_sequence: Optional[int],
-    ) -> Optional[list[LootEvent]]:
-        is_inventory_snapshot = (
-            spec.label == "INVENTORY_TRANSFER"
-            and source_context_candidate == CHARACTER_LOAD_CONTEXT
+    events: list[LootEvent] = []
+    for record_index, (offset_delta, item_offset) in enumerate(records, 1):
+        quantity_offset = spec.quantity_offset + offset_delta
+        item_id = int.from_bytes(message[item_offset : item_offset + 4], "little")
+        quantity = int.from_bytes(
+            message[quantity_offset : quantity_offset + quantity_bytes],
+            "little",
         )
-        quantity_bytes = (
-            _INVENTORY_SNAPSHOT_QUANTITY_BYTES
-            if is_inventory_snapshot
-            else _TRANSFER_QUANTITY_BYTES
-        )
-        declared_storage_deltas = (
-            _declared_storage_record_deltas(spec, message)
-            if spec.label == "INVENTORY_TO_STORAGE"
+
+        if item_id <= 0 or item_id > MAX_PLAUSIBLE_ITEM_ID or quantity <= 0:
+            continue
+
+        inventory_slot = (
+            message[spec.inventory_slot_offset + offset_delta]
+            if spec.inventory_slot_offset is not None
             else None
         )
-
-        if is_inventory_snapshot:
-            # Character-load frames are all-or-nothing.  They may resemble a
-            # normal transfer record, but must never fall back to record-one
-            # or marker scanning when their declared layout is malformed.
-            snapshot_deltas = _declared_inventory_snapshot_record_deltas(
-                spec,
-                message,
+        item_instance = (
+            bytes(
+                message[
+                    spec.item_instance_offset
+                    + offset_delta : spec.item_instance_offset
+                    + offset_delta
+                    + 8
+                ]
             )
-            if snapshot_deltas is None:
-                return None
-            candidate_deltas = snapshot_deltas
-        else:
-            structural_deltas = _structural_record_deltas(
-                spec,
-                message,
-                declared_storage_deltas,
+            if spec.item_instance_offset is not None
+            else None
+        )
+        storage_instance = (
+            bytes(
+                message[
+                    spec.storage_instance_offset
+                    + offset_delta : spec.storage_instance_offset
+                    + offset_delta
+                    + 8
+                ]
             )
-            if structural_deltas is not None:
-                candidate_deltas = structural_deltas
-            else:
-                # None means this layout cannot use structural validation.
-                # A supported layout that fails it returns [] and must never
-                # reach this weaker configured-stride decoder. _scan already
-                # proved the configured length for these layouts.
-                candidate_deltas = []
-                offset_delta = 0
-                while True:
-                    required_end = max(
-                        spec.item_offset + offset_delta + 4,
-                        spec.quantity_offset
-                        + offset_delta
-                        + _TRANSFER_QUANTITY_BYTES,
-                    )
-                    if spec.inventory_slot_offset is not None:
-                        required_end = max(
-                            required_end,
-                            spec.inventory_slot_offset + offset_delta + 1,
-                        )
-                    if spec.item_instance_offset is not None:
-                        required_end = max(
-                            required_end,
-                            spec.item_instance_offset + offset_delta + 8,
-                        )
-                    if spec.storage_instance_offset is not None:
-                        required_end = max(
-                            required_end,
-                            spec.storage_instance_offset + offset_delta + 8,
-                        )
-                    if required_end > len(message):
-                        break
-                    candidate_deltas.append(offset_delta)
-                    if spec.repeat_stride is None:
-                        break
-                    offset_delta += spec.repeat_stride
-
-        records: list[tuple[int, int]] = []
-        for offset_delta in candidate_deltas:
-            item_offset = spec.item_offset + offset_delta
-            quantity_offset = spec.quantity_offset + offset_delta
-            required_end = max(
-                item_offset + 4,
-                quantity_offset + quantity_bytes,
+            if spec.storage_instance_offset is not None
+            else None
+        )
+        events.append(
+            LootEvent(
+                label=spec.label,
+                opcode=spec.opcode,
+                item_id=item_id,
+                quantity=quantity,
+                inventory_slot=inventory_slot,
+                source_context_candidate=source_context_candidate,
+                item_instance=item_instance,
+                storage_instance=storage_instance,
+                message_length=len(message),
+                default_context=spec.default_context,
+                context=context,
+                stream_sequence=stream_sequence,
+                record_offset=item_offset,
+                record_index=record_index if len(records) > 1 else None,
+                record_count=len(records) if len(records) > 1 else None,
+                storage_id=storage_id,
             )
-            if spec.inventory_slot_offset is not None:
-                required_end = max(
-                    required_end, spec.inventory_slot_offset + offset_delta + 1
-                )
-            if spec.item_instance_offset is not None:
-                required_end = max(
-                    required_end, spec.item_instance_offset + offset_delta + 8
-                )
-            if spec.storage_instance_offset is not None:
-                required_end = max(
-                    required_end, spec.storage_instance_offset + offset_delta + 8
-                )
-            if required_end > len(message):
-                continue
-            records.append((offset_delta, item_offset))
-
-        storage_id: Optional[int] = None
-        if spec.label == "INVENTORY_TO_STORAGE" and records:
-            if (
-                spec.source_context_offset is not None
-                and source_context_candidate is not None
-                and len(source_context_candidate) == 4
-            ):
-                # Calibration owns this column. Runtime never scans for a
-                # known-looking town key: an incomplete profile stays
-                # unresolved, and a new numeric ID stays attached to its true
-                # field for an explicit registry diagnostic.
-                storage_id = int.from_bytes(source_context_candidate, "little")
-            # Framing proves records and destination only.  Operation semantics
-            # are stateful: decrement evidence proves manual live activity,
-            # the shared-token companion chain proves worker live activity,
-            # and a hydration cohort proves snapshot state.  No patch-specific
-            # mode or token byte is consulted here, so every storage record
-            # leaves the decoder neutral.
-
-        events: list[LootEvent] = []
-        for record_index, (offset_delta, item_offset) in enumerate(records, 1):
-            quantity_offset = spec.quantity_offset + offset_delta
-            item_id = int.from_bytes(message[item_offset : item_offset + 4], "little")
-            quantity = int.from_bytes(
-                message[quantity_offset : quantity_offset + quantity_bytes],
-                "little",
-            )
-
-            if item_id <= 0 or item_id > MAX_PLAUSIBLE_ITEM_ID or quantity <= 0:
-                continue
-
-            inventory_slot = (
-                message[spec.inventory_slot_offset + offset_delta]
-                if spec.inventory_slot_offset is not None
-                else None
-            )
-            item_instance = (
-                bytes(
-                    message[
-                        spec.item_instance_offset
-                        + offset_delta : spec.item_instance_offset
-                        + offset_delta
-                        + 8
-                    ]
-                )
-                if spec.item_instance_offset is not None
-                else None
-            )
-            storage_instance = (
-                bytes(
-                    message[
-                        spec.storage_instance_offset
-                        + offset_delta : spec.storage_instance_offset
-                        + offset_delta
-                        + 8
-                    ]
-                )
-                if spec.storage_instance_offset is not None
-                else None
-            )
-            events.append(
-                LootEvent(
-                    label=spec.label,
-                    opcode=spec.opcode,
-                    item_id=item_id,
-                    quantity=quantity,
-                    inventory_slot=inventory_slot,
-                    source_context_candidate=source_context_candidate,
-                    item_instance=item_instance,
-                    storage_instance=storage_instance,
-                    message_length=len(message),
-                    default_context=spec.default_context,
-                    context=context,
-                    stream_sequence=stream_sequence,
-                    record_offset=item_offset,
-                    record_index=record_index if len(records) > 1 else None,
-                    record_count=len(records) if len(records) > 1 else None,
-                    storage_id=storage_id,
-                )
-            )
-        if events:
-            return events
-        return [] if is_inventory_snapshot and not candidate_deltas else None
+        )
+    if events:
+        return events
+    return [] if is_inventory_snapshot and not candidate_deltas else None

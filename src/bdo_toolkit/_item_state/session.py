@@ -5,23 +5,22 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from .._capture_backend import (
-    iter_pcap_file,
-    make_packet_handler,
-    open_packet_writer,
-)
+from .._captured_packets import open_captured_packet_writer as open_packet_writer
 from .._capture_options import PacketCaptureOptions
 from .._capture_runtime import (
     DEFAULT_STARTUP_TIMEOUT_SECONDS,
     LivePacketCapture,
     _attach_cleanup_owner,
 )
-from .._engine import PacketEngine
+from .._core import CoreName, core_info
+from .._frame_sources import iter_capture_file
 from .._protocol import DEFAULT_SERVER_PORTS, EventSpec
 from ..capture import (
     _EventCollector,
+    _ItemEngine,
     _ProfileAuthority,
     _load_profile_authority,
+    make_packet_handler,
 )
 from .character_profile import CharacterLayoutProfile
 from ..diagnostics import DecoderHealth
@@ -33,10 +32,6 @@ from .models import ItemStateSnapshot, ItemStateCaptureLimits
 
 
 _CHARACTER_LOAD_STARTUP_TIMEOUT_SECONDS = DEFAULT_STARTUP_TIMEOUT_SECONDS
-# Lossless character-load bursts can arrive heavily out of TCP order.
-# This larger reorder budget is local to finite item-state capture.
-_CHARACTER_LOAD_MAX_PENDING_SEGMENTS = 2048
-_CHARACTER_LOAD_MAX_PENDING_BYTES = 8 * 1024 * 1024
 
 
 def _validate_item_state_identity_specs(specs: Iterable[EventSpec]) -> None:
@@ -137,10 +132,8 @@ def analyze_item_state_pcap(
         on_event=accumulator.observe_event,
         frame_observer=accumulator.observe_frame,
         _profile_authority=authority,
-        _max_pending_segments=_CHARACTER_LOAD_MAX_PENDING_SEGMENTS,
-        _max_pending_bytes=_CHARACTER_LOAD_MAX_PENDING_BYTES,
     )
-    for _ in iter_pcap_file(Path(path), collector.engine):
+    for _ in iter_capture_file(Path(path), collector.engine):
         pass
     collector.finalize()
     return accumulator.snapshot(decoder_health=collector.decoder_health)
@@ -156,7 +149,7 @@ def _validate_save_pcap_path(path: str | Path) -> Path:
 
 
 def _open_packet_writer(path: Path) -> Any:
-    """Open a Scapy writer matching the requested capture container."""
+    """Open a writer of captured bytes for the requested capture container."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise FileExistsError(f"refusing to overwrite existing capture: {path}")
@@ -201,7 +194,7 @@ class CharacterLoadSession:
         self._start_attempted = False
         self._accumulator: Optional[_CharacterStateAccumulator] = None
         self._collector: Optional[_EventCollector] = None
-        self._engine: Optional[PacketEngine] = None
+        self._engine: Optional[_ItemEngine] = None
         self._capture: Optional[LivePacketCapture] = None
         self._capture_writer: Any = None
         self._result: Optional[ItemStateSnapshot] = None
@@ -240,6 +233,11 @@ class CharacterLoadSession:
             return self._error
         capture = self._capture
         return capture.error if capture is not None else None
+
+    @property
+    def core(self) -> CoreName:
+        """Which packet-to-frame core this process runs: "rust" or "python"."""
+        return core_info().name
 
     @property
     def save_pcap_path(self) -> Optional[Path]:
@@ -285,8 +283,6 @@ class CharacterLoadSession:
             on_event=accumulator.observe_event,
             frame_observer=accumulator.observe_frame,
             _profile_authority=self._profile_authority,
-            _max_pending_segments=_CHARACTER_LOAD_MAX_PENDING_SEGMENTS,
-            _max_pending_bytes=_CHARACTER_LOAD_MAX_PENDING_BYTES,
         )
         engine = collector.engine
         packet_handler = make_packet_handler(engine)
@@ -301,7 +297,7 @@ class CharacterLoadSession:
 
             def handle_packet(packet: object) -> None:
                 try:
-                    # Persist the untouched packet before decoding so parser
+                    # Persist the captured bytes before decoding so parser
                     # failures still retain the packet that exposed them.
                     if capture_writer is not None:
                         capture_writer.write(packet)
@@ -314,6 +310,7 @@ class CharacterLoadSession:
                 capture_options=self._capture_options,
                 on_packet=handle_packet,
                 startup_timeout=_CHARACTER_LOAD_STARTUP_TIMEOUT_SECONDS,
+                captured_bytes=True,
             )
             self._accumulator = accumulator
             self._collector = collector

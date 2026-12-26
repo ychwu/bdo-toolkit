@@ -7,6 +7,8 @@ import pytest
 
 from bdo_toolkit import PacketCaptureOptions
 from bdo_toolkit import _capture_runtime as capture_runtime
+from bdo_toolkit import _frame_sources as frame_sources
+from bdo_toolkit._core import core_info
 from bdo_toolkit import capture as capture_module
 from bdo_toolkit._item_state import inventory as inventory_module
 from bdo_toolkit._item_state import _records as records_module
@@ -2376,7 +2378,7 @@ def test_offline_character_state_loads_one_profile_revision(monkeypatch):
         return real_load(path)
 
     monkeypatch.setattr(capture_module, "load_opcode_profile", counted_load)
-    monkeypatch.setattr(session_module, "iter_pcap_file", lambda *args: ())
+    monkeypatch.setattr(session_module, "iter_capture_file", lambda *args: ())
 
     profile = JULY17_OPCODE_PROFILE
     state = analyze_character_load_pcap(
@@ -2436,7 +2438,7 @@ def test_offline_character_load_retains_a_large_out_of_order_storage_frame(
 
     monkeypatch.setattr(
         session_module,
-        "iter_pcap_file",
+        "iter_capture_file",
         replay_delayed_prefix,
     )
 
@@ -2476,9 +2478,11 @@ def test_live_character_load_pins_profile_revision_at_construction(
     monkeypatch.setattr(capture_module, "load_opcode_profile", unexpected_reload)
     session.start()
     assert session._engine is not None
-    manager = session._engine._flow_manager
-    assert manager._max_pending_segments == 2048
-    assert manager._max_pending_bytes == 8 * 1024 * 1024
+    # A login burst needs the shared reorder bounds, not a smaller item limit.
+    assert (frame_sources.MAX_PENDING_SEGMENTS, frame_sources.MAX_PENDING_BYTES) == (
+        2048, 8 * 1024 * 1024,
+    )
+    assert session.core == session._engine.core == core_info().name
     state = session.stop()
 
     assert state.provenance.profile_source == str(JULY17_OPCODE_PROFILE)
@@ -2497,19 +2501,15 @@ def test_live_character_load_can_save_every_filtered_raw_packet(
     character_load_live_fakes,
     suffix,
 ):
-    from scapy.layers.inet import IP, TCP
-    from scapy.packet import Raw
     from scapy.utils import PcapReader
+
+    from _support.captured import packet as captured_packet
 
     FakeSniffer, parser_packets = character_load_live_fakes
     output = tmp_path / "new" / "capture" / f"character-load{suffix}"
-    packet = (
-        IP(src="203.0.113.1", dst="198.51.100.2")
-        / TCP(
-            sport=8889,
-            dport=50000,
-        )
-        / Raw(b"raw-packet-evidence")
+    packet = captured_packet(
+        FlowKey("203.0.113.1", 8889, "198.51.100.2", 50000), 1000.0, 1000,
+        b"raw-packet-evidence",
     )
 
     session = CharacterLoadSession(
@@ -2528,7 +2528,7 @@ def test_live_character_load_can_save_every_filtered_raw_packet(
     with PcapReader(str(output)) as reader:
         saved_packets = list(reader)
     assert len(saved_packets) == 1
-    assert bytes(saved_packets[0]) == bytes(packet)
+    assert bytes(saved_packets[0]) == packet.data
 
 
 def test_live_character_load_refuses_to_overwrite_an_existing_capture(
@@ -2615,13 +2615,11 @@ def test_live_character_load_surfaces_accumulation_limit_without_partial_result(
         def emit(packet):
             nonlocal emitted
             emitted += 1
-            engine._on_event(
+            engine._collector._handle_record(
                 _snapshot_loot_record(
                     timestamp=float(emitted),
-                    # The harness calls the collector callback directly and
-                    # therefore supplies no generic frame-tap evidence. Model
-                    # the real midstream recovery contract with two exactly
-                    # adjacent, fully decoded inventory wrappers.
+                    # The harness hands the collector the records of two
+                    # whole inventory messages, one per packet.
                     sequence=100 + (emitted - 1) * 254,
                     storage=False,
                     instance_byte=emitted,

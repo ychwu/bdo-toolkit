@@ -1,16 +1,54 @@
-"""One item engine/reassembly owner with optional profile-only frame readers."""
-from collections.abc import Callable
+"""Grind on one private packet hub: item receipts, and XP and Agris when enabled."""
+from collections.abc import Callable, Mapping
 
+from .._hub import FrameHub, HubModule
 from .._protocol import BDOFrame, FlowKey
-from ..agris._discovery import AgrisTracker
+from ..agris._module import AgrisStandaloneModule
 from ..agris._profile import profile_layout as agris_layout
 from ..agris.models import AgrisDetectionError
-from ..capture import CaptureIntegrityError, _EventCollector
+from ..capture import _ITEM_FLOW_IDLE_SECONDS, CaptureIntegrityError, _EventCollector
 from ..filters import EventFilter
 from ..profiles import OpcodeProfile, ProfileError
-from ..xp._tracker import XPTracker, profile_layout as xp_layout
+from ..xp._module import XPStandaloneModule
+from ..xp._tracker import profile_layout as xp_layout
 from ..xp.models import XPTrackingError
 from .models import GrindEvent, GrindFeatureError, GrindStatus
+
+
+class _LossGuard(HubModule):
+    """Attached first, so that a gap ends the session before any reader hears of it."""
+
+    name = "grind"
+
+    def opcodes(self) -> frozenset[int]:
+        return frozenset()
+
+    def on_gap(self, flow: FlowKey, generation: int) -> None:
+        raise CaptureIntegrityError("Grind capture has a TCP gap; all enabled readings are incomplete")
+
+
+class _Feature(HubModule):
+    """A strict reader whose own errors end that reader only.
+
+    Loss is the guard's and the pipeline's; a reader hears of frames and of
+    connections that end.
+    """
+
+    def __init__(self, name: str, reader: HubModule,
+                 run: Callable[[Callable[[], None]], None]) -> None:
+        self.name, self._reader, self._run = name, reader, run
+
+    def opcodes(self) -> frozenset[int] | None:
+        return self._reader.opcodes()
+
+    def attached(self, hub: FrameHub, flows: Mapping[int, FlowKey]) -> None:
+        self._reader.attached(hub, flows)
+
+    def on_frame(self, frame: BDOFrame) -> None:
+        self._run(lambda: self._reader.on_frame(frame))
+
+    def on_flow_close(self, flow: FlowKey, generation: int, cause: str) -> None:
+        self._run(lambda: self._reader.on_flow_close(flow, generation, cause))
 
 
 class GrindPipeline:
@@ -29,31 +67,42 @@ class GrindPipeline:
             raise ValueError("expected_maximum_points requires track_agris=True")
         self._publish = publish
         self._failed: set[str] = set()
-        self._finishing = False
-        # No tracker construction or discovery work for disabled features.
-        self.xp = XPTracker(xp_layout(profile), publish) if track_xp else None
-        self.agris = (AgrisTracker(expected_maximum_points=expected_maximum_points,
-                        profile_layout=agris_layout(profile), on_balance=publish)
-                      if track_agris and expected_maximum_points is not None else None)
+        # No reader construction or discovery work for disabled features.
+        self._xp = XPStandaloneModule(xp_layout(profile), publish) if track_xp else None
+        self._agris = (AgrisStandaloneModule(expected_maximum_points=expected_maximum_points, options=None,
+                                             on_balance=publish, layout=agris_layout(profile))
+                       if track_agris and expected_maximum_points is not None else None)
+        self.xp = self._xp.tracker if self._xp else None
+        self.agris = self._agris.tracker if self._agris else None
         receipt_sources = {"Mob Drop"}
         if track_gathering:
             receipt_sources.add("Gathering")
+        # A live hub also expires a gap at the capture time of a later packet,
+        # so steady traffic cannot hide a loss.
+        self._hub = FrameHub(ports, live=live, idle_seconds=_ITEM_FLOW_IDLE_SECONDS if live else None)
+        self._hub.attach(_LossGuard())
+        # Items hold a chunk's frames until it is complete; attached before
+        # the readers so that their events keep their order across chunks.
         self.collector = _EventCollector(
             server_ports=ports, opcode_profile=profile,
             event_filter=EventFilter(event_types={"item_received"}, sources=receipt_sources),
-            on_event=publish,
-            _unhinted_frame_observer=self._observe if track_xp or track_agris else None,
-            _flow_close_observer=self._close_flow,
-            _flow_reset_observer=self._gap,
-            _max_pending_segments=2048, _max_pending_bytes=8 * 1024 * 1024,
-            _defer_gap_timeouts=live,
+            on_event=publish, _hub=self._hub,
         )
         if not any(spec.label == "INVENTORY_TRANSFER" and spec.source_context_offset is not None
                    for spec in self.collector.event_specs):
             raise ProfileError("GrindSession requires an inventory receipt layout with source context")
+        if self._xp is not None:
+            self._hub.attach(_Feature("xp", self._xp, self._xp_call))
+        if self._agris is not None:
+            self._hub.attach(_Feature("agris", self._agris, self._agris_call))
         self.engine = self.collector.engine
+        self.core = self._hub.core
 
     def snapshot(self) -> GrindStatus:
+        if self._agris is not None and "agris" not in self._failed:
+            # With a profile only Agris frames reach its reader; the status
+            # counts every frame, until the reader fails.
+            self._agris._count()
         return GrindStatus("degraded" if self._failed else "ready",
                            self.xp.snapshot() if self.xp else None,
                            self.agris.snapshot() if self.agris else None)
@@ -74,25 +123,6 @@ class GrindPipeline:
                 self._failed.add("agris")
                 self._publish(GrindFeatureError("agris", str(exc)))
 
-    def _observe(self, frame: BDOFrame) -> None:
-        xp, agris = self.xp, self.agris
-        if xp is not None:
-            self._xp_call(lambda: xp.observe(frame))
-        if agris is not None:
-            self._agris_call(lambda: agris.observe(frame))
-
-    def _close_flow(self, flow: FlowKey) -> None:
-        xp, agris = self.xp, self.agris
-        if not self._finishing:
-            if xp is not None:
-                self._xp_call(lambda: xp.close_flow(flow))
-            if agris is not None:
-                self._agris_call(lambda: agris.close_flow(flow))
-
-    @staticmethod
-    def _gap(flow: FlowKey, generation: int, sequence: int) -> None:
-        raise CaptureIntegrityError("Grind capture has a TCP gap; all enabled readings are incomplete")
-
     @property
     def server_ports(self) -> frozenset[int]:
         return self.engine.server_ports
@@ -109,6 +139,21 @@ class GrindPipeline:
         if self.evictions:
             raise CaptureIntegrityError("Grind capture flow limit reached; all enabled readings are incomplete")
 
+    def feed(self, link_type: int, timestamp: float, data: bytes) -> None:
+        """One captured packet, undissected."""
+        self.engine.feed(link_type, timestamp, data)
+        self._check_loss()
+
+    @property
+    def hub(self) -> FrameHub:
+        return self._hub
+
+    def after_packet(self) -> None:
+        """What ``feed`` does after the hub, for a capture that feeds the
+        hub itself."""
+        self.collector.flush()
+        self._check_loss()
+
     def process_tcp_segment(self, *, source_ip: str, source_port: int, destination_ip: str,
                             destination_port: int, sequence: int, payload: bytes, timestamp: float,
                             syn: bool = False, rst: bool = False, fin: bool = False) -> None:
@@ -123,10 +168,6 @@ class GrindPipeline:
         return result
 
     def finish(self) -> None:
-        self._finishing = True
-        try:
-            self.engine.finish()
-            self._check_loss()
-            self.collector.finalize()
-        finally:
-            self._finishing = False
+        self.engine.finish()
+        self._check_loss()
+        self.collector.finalize()

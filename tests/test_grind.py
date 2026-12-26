@@ -8,9 +8,13 @@ import pytest
 from bdo_toolkit import BDOEvent, CaptureIntegrityError, EventFilter, LiveCaptureOptions, load_opcode_profile, replay_pcap
 from bdo_toolkit._capture_backend import iter_pcap_file, make_packet_handler
 from bdo_toolkit._capture_runtime import CaptureStats
+from bdo_toolkit._captured_packets import CapturedPacket
 from bdo_toolkit.agris import AgrisBalance, replay_agris
+from bdo_toolkit.agris import _module as agris_module
+from bdo_toolkit.xp import _module as xp_module
 from bdo_toolkit.grind import GrindFeatureError, GrindSession
 from bdo_toolkit.grind import session as module
+from bdo_toolkit import _tracked_capture as tracked_module
 from bdo_toolkit.grind import _pipeline as pipeline_module
 from bdo_toolkit.grind._pipeline import GrindPipeline
 from bdo_toolkit.profiles import ProfileError
@@ -59,12 +63,12 @@ def packets(messages, *, fragmented=False):
     result = []
     now = time.time()
     # SYN anchors the exact origin before testing arbitrary fragmentation.
-    syn = Ether() / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
+    syn = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
         sport=FLOW.source_port, dport=FLOW.destination_port, seq=seq - 1, flags="S")
     syn.time = now
     result.append(syn)
     for index, message in enumerate(chunks):
-        p = Ether() / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
+        p = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(src=FLOW.source_ip, dst=FLOW.destination_ip) / TCP(
             sport=FLOW.source_port, dport=FLOW.destination_port, seq=seq, flags="PA") / Raw(message)
         p.time = now + index * .001
         result.append(p)
@@ -113,8 +117,8 @@ def test_replay_parity_all_feature_combinations(profile, tmp_path, xp, agris, fr
 def test_disabled_readers_never_construct_or_discover(profile, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("disabled reader was constructed")
-    monkeypatch.setattr(pipeline_module, "XPTracker", forbidden)
-    monkeypatch.setattr(pipeline_module, "AgrisTracker", forbidden)
+    monkeypatch.setattr(xp_module, "XPTracker", forbidden)
+    monkeypatch.setattr(agris_module, "AgrisTracker", forbidden)
     rows = []
     owner = pipeline(replace(profile, xp=None, agris=None), rows, xp=False, agris=False, gathering=True)
     handler = make_packet_handler(owner)
@@ -132,7 +136,7 @@ def test_enabled_readers_never_search_or_refresh_discovery(profile, monkeypatch)
     def forbidden(*args, **kwargs):
         raise AssertionError("profile recording entered discovery")
     for name in ("_add_family", "_update_family", "_find_candidates", "refresh"):
-        monkeypatch.setattr(pipeline_module.AgrisTracker, name, forbidden)
+        monkeypatch.setattr(agris_module.AgrisTracker, name, forbidden)
     rows = []
     owner = pipeline(profile, rows)
     handler = make_packet_handler(owner)
@@ -170,7 +174,8 @@ def fake(monkeypatch):
             self.running = True
             for p in self.input_packets if self.input_packets is not None else packets(traffic()):
                 try:
-                    self.callback(p)
+                    # The session reads the bytes as captured, undissected.
+                    self.callback(CapturedPacket(1, float(p.time), bytes(p)))
                 except BaseException as exc:
                     self.error = exc
                     break
@@ -178,7 +183,7 @@ def fake(monkeypatch):
         capture = Capture(**kwargs)
         captures.append(capture)
         return capture
-    monkeypatch.setattr(module, "LivePacketCapture", factory)
+    monkeypatch.setattr(tracked_module, "LivePacketCapture", factory)
     return Capture, captures
 
 
@@ -189,14 +194,13 @@ def session(profile, **kwargs):
 
 @pytest.mark.parametrize("gathering", [None, True])
 def test_live_one_capture_and_reassembly_deadline_and_clean_stop(profile, fake, monkeypatch, gathering):
-    from bdo_toolkit import _engine
     managers = []
-    original = _engine.FlowManager
-    def factory(**kwargs):
-        result = original(**kwargs)
+    original = pipeline_module.FrameHub
+    def factory(*args, **kwargs):
+        result = original(*args, **kwargs)
         managers.append(result)
         return result
-    monkeypatch.setattr(_engine, "FlowManager", factory)
+    monkeypatch.setattr(pipeline_module, "FrameHub", factory)
     messages = traffic()
     messages[4:4] = [loot_preview_frame(7005, 6), drop(7005, 6, context="0471ee0e")]
     fake[0].input_packets = packets(messages)
@@ -314,6 +318,81 @@ def test_gap_and_flow_eviction_are_shared_failures(profile):
             destination_ip=FLOW.destination_ip, destination_port=41000,
             sequence=999, payload=b"", timestamp=1., syn=True)
     assert owner.evictions == 1
+
+
+def busy_stream(spacing, seconds=6.0, *, start=None, lost=3, late=None):
+    """A connection with a packet every ``spacing`` seconds and one segment missing.
+
+    ``late`` sends the missing segment that many seconds after the hole
+    opened. Returns the packets and the capture time of the first packet
+    behind the hole.
+    """
+    count = round(seconds / spacing)
+    messages = [xp_frame(100 + step).message if step % 2 else drop(7003 + step % 3, 1) for step in range(count)]
+    pkts = packets(messages)
+    start = pkts[0].time if start is None else start
+    for index, item in enumerate(pkts):
+        item.time = start + index * spacing
+    missing = pkts.pop(lost)
+    lost_at = float(pkts[lost].time)
+    if late is not None:
+        position = next(index for index, item in enumerate(pkts) if item.time > lost_at + late)
+        missing.time = (float(pkts[position - 1].time) + float(pkts[position].time)) / 2
+        pkts.insert(position, missing)
+    return pkts, lost_at
+
+
+@pytest.mark.parametrize("spacing", [0.2, 0.04, 0.01])
+def test_a_lost_packet_ends_a_live_pipeline_while_traffic_keeps_flowing(profile, spacing):
+    # Nobody calls service_gaps: the wire is never quiet.
+    output = []
+    owner = pipeline(profile, output, agris=False, live=True)
+    handler = make_packet_handler(owner)
+    pkts, lost_at = busy_stream(spacing)
+    failed_at = None
+    for item in pkts:
+        try:
+            handler(item)
+        except CaptureIntegrityError as exc:
+            assert "TCP gap" in str(exc)
+            failed_at = float(item.time)
+            break
+    assert failed_at is not None and owner.tcp_gap_resets == 1
+    assert lost_at + 1.5 - 1e-6 <= failed_at <= lost_at + 1.5 + spacing + 1e-6
+    # Only what came before the hole was delivered.
+    assert len(output) == 2
+
+
+def test_a_late_retransmission_in_a_live_backlog_fills_the_hole(profile):
+    output = []
+    owner = pipeline(profile, output, agris=False, live=True)
+    handler = make_packet_handler(owner)
+    pkts, _ = busy_stream(0.04, late=1.4)
+    for item in pkts:
+        handler(item)
+    assert owner.tcp_gap_resets == 0
+    readings = [item for item in output if isinstance(item, XPReading)]
+    # Every message arrives, the late one included.
+    assert len(readings) == 75 and len(output) == 150
+    owner.finish()
+
+
+@pytest.mark.parametrize("spacing", [0.04, 0.01])
+def test_a_live_grind_session_fails_at_the_gap_instead_of_freezing(profile, fake, spacing):
+    # Capture times a minute ahead of the wall clock: no idle timer can help.
+    pkts, _ = busy_stream(spacing, start=time.time() + 60)
+    fake[0].input_packets = pkts
+    owner = session(profile)
+    try:
+        owner.start()
+    except CaptureIntegrityError:
+        pass
+    wait_stopped(owner)
+    with pytest.raises(CaptureIntegrityError, match="TCP gap"):
+        owner.poll(0)
+    assert owner.status.status == "invalid" and owner.health.tcp_gap_resets == 1
+    with pytest.raises(CaptureIntegrityError, match="TCP gap"):
+        owner.stop()
 
 
 @pytest.mark.parametrize("ordering", ["reordered", "no-syn", "coalesced"])
@@ -448,7 +527,7 @@ def test_unexpected_decoder_exception_is_not_swallowed(profile, fake, monkeypatc
     failure = ValueError("unexpected bug")
     def broken(*args):
         raise failure
-    monkeypatch.setattr(pipeline_module.XPTracker, "observe", broken)
+    monkeypatch.setattr(xp_module.XPTracker, "observe", broken)
     owner = session(profile, capture_seconds=.02)
     try:
         owner.start()
@@ -491,22 +570,24 @@ def test_immediate_stop_detects_missing_fin_tail(profile, fake, xp, agris):
         assert owner.status.agris.balance is None
 
 
-@pytest.mark.parametrize("syn", [False, True])
 @pytest.mark.parametrize("xp,agris", [(True, False), (False, True), (True, True)])
-def test_partial_prefix_item_hint_cannot_change_optional_framing(profile, tmp_path, syn, xp, agris):
+def test_partial_prefix_item_hint_cannot_change_optional_framing(profile, tmp_path, xp, agris):
     from scapy.all import wrpcap
+    # A capture that starts inside a message whose bytes hold an item header.
+    # The two segments after it end on a boundary and prove the chain.
+    readings = xp_frame(900).message + next(agris_frames((99960,))).message
     payload = (b"\xff" * 7 + (100).to_bytes(2, "little") + b"\x00\x4a\x19"
-               + b"\xff" * 10 + xp_frame(900).message + next(agris_frames((99960,))).message)
-    pkts = packets([payload])
+               + b"\xff" * 10 + readings)
+    pkts = packets([payload, readings, readings])
     path = tmp_path / "midstream.pcap"
-    wrpcap(str(path), pkts if syn else pkts[1:])
+    wrpcap(str(path), pkts[1:])
     rows = []
     owner = pipeline(profile, rows, xp=xp, agris=agris)
     list(iter_pcap_file(path, owner))
     standalone_xp = list(replay_xp(path, profile=profile))
     standalone_agris = list(replay_agris(path, profile=profile, expected_maximum_points=100000))
     assert [r.current_xp for r in standalone_xp] == [900]
-    assert [r.remaining_points for r in standalone_agris] == [99960]
+    assert [r.remaining_points for r in standalone_agris] == [99960] * 3
     assert [r for r in rows if isinstance(r, XPReading)] == (standalone_xp if xp else [])
     assert [r for r in rows if isinstance(r, AgrisBalance)] == (standalone_agris if agris else [])
     assert [r for r in rows if isinstance(r, BDOEvent)] == list(replay_pcap(
@@ -515,20 +596,26 @@ def test_partial_prefix_item_hint_cannot_change_optional_framing(profile, tmp_pa
 
 
 @pytest.mark.parametrize("xp,agris", [(False, False), (True, False), (False, True), (True, True)])
-def test_optional_readers_share_one_unhinted_scanner_only_when_enabled(profile, monkeypatch, xp, agris):
-    from bdo_toolkit import _engine
-    original = _engine.FrameCollectorScanner
-    hints = []
+def test_every_reader_combination_shares_one_reassembler_and_framer(profile, monkeypatch, xp, agris):
+    hubs = []
+    original = pipeline_module.FrameHub
     def factory(*args, **kwargs):
-        hints.append("known_opcodes" in kwargs)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(_engine, "FrameCollectorScanner", factory)
-    owner = pipeline(profile, [], xp=xp, agris=agris)
+        hubs.append(original(*args, **kwargs))
+        return hubs[-1]
+    monkeypatch.setattr(pipeline_module, "FrameHub", factory)
+    rows = []
+    owner = pipeline(profile, rows, xp=xp, agris=agris)
     handler = make_packet_handler(owner)
     for packet in packets(traffic()):
         handler(packet)
     owner.finish()
-    assert hints == ([True, False] if xp or agris else [True])
+    assert len(hubs) == 1 and owner.core == hubs[0].core
+    names = [slot.module.name for slot in hubs[0]._slots]
+    assert names[1] == "items" and len(names) == 2 + xp + agris
+    # Receipts need no storage origin search, and ask only for their opcodes.
+    assert owner.collector._tracker is None
+    assert owner.collector.wanted_opcodes == frozenset({0x194A, 0x1643})
+    assert len(rows) == 2 + 3 * xp + 2 * agris
 
 
 def test_standalone_optional_replays_also_reject_missing_fin_tail(profile, tmp_path):

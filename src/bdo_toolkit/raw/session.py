@@ -3,12 +3,8 @@ from pathlib import Path
 
 from .._capture_options import LiveCaptureOptions
 from .._tracked_capture import TrackedLiveSession
-from ._collector import RawTracker
-from .models import RawMessage
-
-# Raw traffic is far denser than item or XP events: logins and zone loads
-# arrive as thousands of messages per second.
-DEFAULT_RAW_EVENT_QUEUE_SIZE = 16384
+from ._module import DEFAULT_RAW_EVENT_QUEUE_SIZE, RawStandaloneModule
+from .models import RawCaptureHealth, RawMessage
 
 
 class LiveRawSession(TrackedLiveSession[RawMessage, None]):
@@ -26,6 +22,10 @@ class LiveRawSession(TrackedLiveSession[RawMessage, None]):
                  save_pcap: str | Path | None = None) -> None:
         if live_options is not None and not isinstance(live_options, LiveCaptureOptions):
             raise TypeError("live_options must be LiveCaptureOptions or None")
-        super().__init__(label="Raw", make_tracker=RawTracker,
+        super().__init__(label="Raw", make_module=RawStandaloneModule,
                          live_options=live_options or LiveCaptureOptions(event_queue_size=DEFAULT_RAW_EVENT_QUEUE_SIZE),
                          capture_seconds=capture_seconds, save_pcap=save_pcap)
+
+    @property
+    def health(self) -> RawCaptureHealth:
+        return RawCaptureHealth(messages_observed=self._hub.messages, **self._health_counts())

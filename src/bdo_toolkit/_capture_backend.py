@@ -8,7 +8,7 @@ from typing import Any, Iterable, Iterator, Optional, Protocol
 
 
 class SegmentConsumer(Protocol):
-    """Anything that accepts TCP segments (PacketEngine, FlowManager)."""
+    """Anything that accepts TCP segments (a FlowManager, a pipeline)."""
 
     def process_tcp_segment(
         self,

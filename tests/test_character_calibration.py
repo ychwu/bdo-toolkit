@@ -88,8 +88,7 @@ def synthetic_login():
     return frames
 
 
-@pytest.mark.parametrize("slots", [45, 46, 47, 49])
-def test_equipment_count_derived_from_corroborated_login(slots):
+def _equipped_login(slots):
     frames = synthetic_login()
     owner = sha256(b"anon 8").digest()[:8]
     gear = bytearray(13 + slots * 221)
@@ -105,10 +104,32 @@ def test_equipment_count_derived_from_corroborated_login(slots):
         message[3:5] = opcode.to_bytes(2, "little")
         frames.append(RawMessage(bytes(message), 1.0, frames[0].flow, 1,
                                  len(frames), len(frames) * 65536))
+    return frames
+
+
+@pytest.mark.parametrize("slots", [45, 46, 47, 49])
+def test_equipment_count_derived_from_corroborated_login(slots):
+    frames = _equipped_login(slots)
     result = _calibrate(frames, NOVEMBER, Witnesses())
     assert result.profile.tables["active"].fixed_count == slots
     assert result.profile.tables["portrait"].fields["owner"] == 20
     assert "active" not in _calibrate(frames[:-1], NOVEMBER, Witnesses()).profile.tables
+
+
+def test_agreeing_equipment_views_prefer_unique_portrait():
+    from dataclasses import replace
+
+    frames = _equipped_login(47)
+    portrait = frames[-1]
+    repeated = bytearray(portrait.message)
+    repeated[3:5] = (507).to_bytes(2, "little")
+    frames.append(replace(portrait, message=bytes(repeated)))
+    # Two equally plausible one-off layouts still leave the choice unresolved.
+    assert "portrait" not in _calibrate(frames, NOVEMBER, Witnesses()).profile.tables
+    repeated[20:28] = bytes(8)
+    frames.append(replace(portrait, message=bytes(repeated)))
+    result = _calibrate(frames, NOVEMBER, Witnesses())
+    assert result.profile.tables["portrait"].opcode == 506
 
 
 def test_live_discovers_rotated_opcodes_without_reference(monkeypatch, tmp_path):
@@ -176,7 +197,7 @@ def test_default_replay_reports_unavailable_and_still_returns_other_sections(
 ):
     from bdo_toolkit._item_state import session as module
 
-    monkeypatch.setattr(module, "iter_pcap_file", lambda *args: ())
+    monkeypatch.setattr(module, "iter_capture_file", lambda *args: ())
     profile = tmp_path / "opcodes.local"
     profile.write_bytes(JULY17_OPCODE_PROFILE.read_bytes())
     side = Path(str(profile) + ".characters.json")

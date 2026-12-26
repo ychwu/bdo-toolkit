@@ -1,5 +1,8 @@
 """Public API for the passive bdo-toolkit."""
 
+import importlib
+from typing import TYPE_CHECKING
+
 from ._async_sessions import AsyncCalibrationSession, AsyncLiveCaptureSession
 from ._capture_options import LiveCaptureOptions, PacketCaptureOptions
 from ._capture_runtime import CaptureEndpoint
@@ -41,8 +44,19 @@ from .origin_learning import (
     promote_origin_candidates,
 )
 from .writers import ConsoleEventWriter, JsonlEventWriter
-from . import agris, grind, raw, solare, xp
+from . import agris, grind, raw, xp
 from ._version import __version__
+
+if TYPE_CHECKING:
+    from . import hub, solare
+
+
+def __getattr__(name: str) -> object:
+    # Solare and the hub are loaded on first use, so that importing the
+    # package, or one of them, does not load the other.
+    if name in ("solare", "hub"):
+        return importlib.import_module(f".{name}", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "AsyncCalibrationSession",
@@ -85,6 +99,7 @@ __all__ = [
     "capture_live",
     "agris",
     "grind",
+    "hub",
     "fetch_opcode_profile",
     "load_opcode_profile",
     "promote_origin_candidates",

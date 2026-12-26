@@ -22,7 +22,10 @@ from fixture_paths import (
 
 from bdo_toolkit import EventFilter, replay_pcap
 from bdo_toolkit._deposit_origin import DecrementSpec, DepositOriginTracker
-from bdo_toolkit._engine import PacketEngine, toolkit_event_from_record
+from bdo_toolkit._captured_packets import RAW_IP_LINK_TYPE, segment_packet
+from bdo_toolkit._engine import toolkit_event_from_record
+from bdo_toolkit._framing import FrameMessageDecoder
+from bdo_toolkit._hub import FrameHub, HubModule
 from bdo_toolkit._protocol import BDOFrame, EventSpec, FlowKey, PacketContext
 from bdo_toolkit._profile_runtime import validate_runtime_profile
 from bdo_toolkit.capture import _EventCollector
@@ -38,19 +41,13 @@ requires_fixtures = pytest.mark.skipif(
 
 
 def test_closed_flow_histories_are_released_across_long_sessions():
-    tracker = DepositOriginTracker(decrement_specs=(), emit=lambda event: None)
-    engine = PacketEngine(
-        server_ports=(8889,),
-        event_specs=(),
-        on_event=lambda event, raw: None,
-        frame_observer=tracker.observe_frame,
-        stream_observer=tracker.observe_stream,
-        flow_close_observer=tracker.close_flow,
-    )
+    collector = _EventCollector(server_ports=(8889,), opcode_profile=JULY17_OPCODE_PROFILE)
+    tracker = collector._tracker
+    assert tracker is not None
     generic_frame = b"\x05\x00\x00\x34\x12"
 
     for index in range(1000):
-        engine.process_tcp_segment(
+        collector.engine.process_tcp_segment(
             source_ip="10.0.0.1",
             source_port=8889,
             destination_ip="10.0.0.2",
@@ -62,12 +59,11 @@ def test_closed_flow_histories_are_released_across_long_sessions():
         )
 
     assert tracker._recent == {}
-    assert tracker._stream_spans == {}
+    assert tracker._frames == {}
     assert tracker._first_record_boundaries == {}
     assert tracker._observed_chains == set()
     assert tracker._manual._manual_candidates == {}
     assert tracker._manual._manual_candidate_bytes == 0
-    assert tracker._discovery._companion_discoveries == {}
 
 # Worker deposits span BOTH storage-delta context modes (05 and 20).
 WORKER_FIXTURES = [
@@ -247,7 +243,7 @@ def _tracker(emitted):
     )
 
 
-def test_discovery_reuses_negative_matches_but_rechecks_overlapping_bytes(monkeypatch):
+def _count_discoveries(monkeypatch):
     calls = []
 
     def counted_discovery(**kwargs):
@@ -255,9 +251,14 @@ def test_discovery_reuses_negative_matches_but_rechecks_overlapping_bytes(monkey
         return discover_companion_observation(**kwargs)
 
     monkeypatch.setattr(
-        "bdo_toolkit._origin.discovery.discover_companion_observation",
+        "bdo_toolkit._origin.tracker.discover_companion_observation",
         counted_discovery,
     )
+    return calls
+
+
+def test_each_later_message_is_read_once(monkeypatch):
+    calls = _count_discoveries(monkeypatch)
     emitted = []
     tracker = _tracker(emitted)
     delta, first, second = _worker_chain()
@@ -265,34 +266,57 @@ def test_discovery_reuses_negative_matches_but_rechecks_overlapping_bytes(monkey
     tracker.register(_storage_event(message_length=80))
     missing_token = bytearray(first.message)
     missing_token[36:44] = b"\x00" * 8
-    context = PacketContext(1000.0, FLOW, stream_start=1080)
-    payload = bytes(missing_token) + second.message
-    tracker.observe_stream(payload, context)
-    assert len(calls) == 1
+    frames = [replace(first, message=bytes(missing_token)), second]
     for _ in range(10):
-        tracker.observe_stream(payload, context)
-    assert len(calls) == 1
+        tracker.begin_frames(frames)
+    # Only one of the two holds the operation's token: no pair to examine,
+    # however often the same frames are shown.
+    assert calls == []
+    pending = tracker._pending[0]
+    assert pending.scan is not None and pending.scan.read == 2
     assert emitted == []
 
-    # The newest overlapping bytes now supply a real chain. A sequence-only
-    # cache would incorrectly keep the earlier negative result.
-    tracker.observe_stream(first.message, context)
-    assert len(calls) == 2
+    # A message already read is not read again, even if other bytes are
+    # shown at its position. A stream never changes the bytes at a position.
+    tracker.begin_frames([first])
+    assert calls == []
+    tracker.finalize_all()
+    assert [event.source for event in emitted] == [None]
+
+
+def test_a_pair_is_examined_once_and_a_complete_window_closes(monkeypatch):
+    calls = _count_discoveries(monkeypatch)
+    emitted = []
+    tracker = _tracker(emitted)
+    delta, first, second = _worker_chain()
+    tracker.observe_frame(delta)
+    tracker.register(_storage_event(message_length=80))
+    # Two fillers first, so the pair is not adjacent and waits for the
+    # window to close.
+    filler = b"\x09\x00\x00\x77\x66" + bytes(4)
+    position = 1080
+    frames = []
+    for message in (filler, first.message, filler, second.message):
+        frames.append(BDOFrame(len(frames) + 1, message, PacketContext(1000.0, FLOW), position))
+        position += len(message)
+    tracker.begin_frames(frames)
+    assert len(calls) == 1 and emitted == []
+    for _ in range(5):
+        tracker.begin_frames(frames)
+    assert len(calls) == 1
+    more = []
+    for _ in range(28):
+        more.append(BDOFrame(len(more) + 9, filler, PacketContext(1000.0, FLOW), position))
+        position += len(filler)
+    tracker.begin_frames(more)
+    assert len(calls) == 1
     assert [event.source for event in emitted] == ["Worker Production"]
 
 
 @pytest.mark.parametrize("reused_token", [False, True])
-@pytest.mark.parametrize("entry_limit, byte_limit", [
-    (0, 0), (4096, 64), (1, 2 * 1024 * 1024), (4096, 180),
-    (4096, 2 * 1024 * 1024),
-])
-def test_discovery_cache_pressure_preserves_late_storage_ownership(
-    reused_token, entry_limit, byte_limit,
-):
+def test_a_late_storage_boundary_keeps_ownership_provisional(reused_token):
     emitted = []
     tracker = _tracker(emitted)
-    tracker._discovery.COMPANION_DISCOVERY_CACHE_LIMIT = entry_limit
-    tracker._discovery.COMPANION_DISCOVERY_CACHE_BYTES = byte_limit
     delta_a, first, second = _worker_chain()
     token_b = (
         delta_a.message[18:26] if reused_token
@@ -301,10 +325,10 @@ def test_discovery_cache_pressure_preserves_late_storage_ownership(
     delta_b, _, _ = _worker_chain(delta_seq=1080, token=token_b)
     # Raw bytes arrive before target registration supplies the crossed
     # wrapper's first-record boundary. Positive discovery must remain provisional.
-    tracker.observe_stream(
-        delta_a.message + delta_b.message + first.message + second.message,
-        PacketContext(1000.0, FLOW, stream_start=1000),
-    )
+    tracker.begin_frames([
+        delta_a, delta_b,
+        replace(first, stream_sequence=1160), replace(second, stream_sequence=1218),
+    ])
     tracker.register(_storage_event(message_length=80), raw_message=delta_a.message)
     assert tracker._pending[0].awaiting_storage_boundaries == frozenset({1080})
     assert emitted == []
@@ -312,31 +336,14 @@ def test_discovery_cache_pressure_preserves_late_storage_ownership(
         _storage_event(item_id=7003, seq=1080, message_length=80),
         raw_message=delta_b.message,
     )
-    assert len(tracker._discovery._companion_discoveries) <= entry_limit
-    assert tracker._discovery._companion_discovery_bytes <= byte_limit
-    assert tracker._discovery._companion_discovery_bytes == sum(
-        size for _observation, size in tracker._discovery._companion_discoveries.values()
-    )
     tracker.finalize_all()
     assert {event.item_id: event.source for event in emitted} == {
         7002: None if reused_token else "Worker Production",
         7003: None,
     }
-    assert tracker._discovery._companion_discoveries == {}
-    assert tracker._discovery._companion_discovery_bytes == 0
 
 
-def test_cached_discovery_preserves_independent_operation_and_flow_identity(monkeypatch):
-    calls = []
-
-    def counted_discovery(**kwargs):
-        calls.append(None)
-        return discover_companion_observation(**kwargs)
-
-    monkeypatch.setattr(
-        "bdo_toolkit._origin.discovery.discover_companion_observation",
-        counted_discovery,
-    )
+def test_equal_bytes_keep_independent_operation_and_flow_identity():
     emitted = []
     observations = []
     tracker = DepositOriginTracker(
@@ -358,36 +365,46 @@ def test_cached_discovery_preserves_independent_operation_and_flow_identity(monk
         tracker.register(event, raw_message=delta.message)
         tracker.observe_frame(replace(first, context=context))
         tracker.observe_frame(replace(second, context=context))
-    assert len(calls) == 1
     assert [(o.flow, o.stream_sequence, o.timestamp) for o in observations] == identities
     assert len({o.observation_id for o in observations}) == 3
     assert [event.source for event in emitted] == ["Worker Production"] * 3
-    assert tracker._discovery._companion_discoveries
-    tracker.close_flow(other_flow)
-    assert tracker._discovery._companion_discoveries == {}
-    assert tracker._discovery._companion_discovery_bytes == 0
 
 
-def test_discovery_cache_key_preserves_prefix_boundary_and_frame_validation():
-    tracker = _tracker([])
+@pytest.mark.parametrize("seed", range(20))
+def test_the_token_filter_never_hides_a_pair_discovery_would_find(seed):
+    """The search looks at a pair only if both hold one of the storage
+    message's eligible tokens. That must be true of every pair the full
+    three-message check accepts, whatever the prefix boundary."""
+    import random
+
+    rng = random.Random(f"token-filter-{seed}")
     delta, first, second = _worker_chain()
-    tracker.register(_storage_event(message_length=80), raw_message=delta.message)
-    pending = tracker._pending[0]
-    for message, boundary in (
-        (delta.message, 37),
-        (delta.message, 20),  # Cuts the token, even with otherwise identical bytes.
-        (delta.message[:-1], 37),  # Same prefix but inconsistent declared length.
-        (delta.message, 37),
-    ):
-        actual = tracker._discovery.discover(
-            pending, message, first.message, second.message, boundary,
-        )
-        expected = discover_companion_observation(
-            delta_message=message, first_message=first.message,
-            second_message=second.message, timestamp=1000.0, flow=FLOW,
+    for _ in range(200):
+        messages = []
+        for source in (delta.message, first.message, second.message):
+            message = bytearray(source)
+            if rng.random() < 0.5:
+                at = rng.randrange(5, len(message))
+                message[at] = rng.randrange(256)
+            if rng.random() < 0.2:
+                # Plant the delta's bytes somewhere else.
+                at = rng.randrange(5, len(message) - 8)
+                start = rng.randrange(5, 60)
+                message[at:at + 8] = delta.message[start:start + 8]
+            messages.append(bytes(message))
+        boundary = rng.choice((12, 13, 20, 26, 37, 60, 80, 81))
+        found = discover_companion_observation(
+            delta_message=messages[0], first_message=messages[1],
+            second_message=messages[2], timestamp=1000.0, flow=FLOW,
             stream_sequence=1000, delta_prefix_end=boundary,
         )
-        assert actual == expected
+        tokens = DepositOriginTracker._eligible_tokens(messages[0], boundary)
+        held = [
+            {token for token in tokens if message.find(token, 5) >= 0}
+            for message in messages[1:]
+        ]
+        if found is not None:
+            assert held[0] & held[1]
 
 
 def _instance_manual_tracker(emitted):
@@ -1453,20 +1470,10 @@ def test_companions_already_in_segment_finalize_immediately():
 
 
 def test_worker_chain_resynchronizes_generic_tap_after_midframe_start():
-    """A known delta boundary restores the generic tap after attachment."""
+    """The one framer finds the boundary after a start inside a message."""
     emitted = []
     tracker = _tracker(emitted)
     tapped_frames = []
-
-    def observe_frame(frame):
-        tapped_frames.append(frame)
-        tracker.observe_frame(frame)
-
-    def handle_record(record, raw_message):
-        tracker.register(
-            toolkit_event_from_record(record),
-            raw_message=raw_message,
-        )
 
     spec = EventSpec(
         label="INVENTORY_TO_STORAGE",
@@ -1480,13 +1487,16 @@ def test_worker_chain_resynchronizes_generic_tap_after_midframe_start():
         single_record_message_length=80,
         default_context="Storage",
     )
-    engine = PacketEngine(
-        server_ports=(8889,),
-        event_specs=(spec,),
-        on_event=handle_record,
-        frame_observer=observe_frame,
-        stream_observer=tracker.observe_stream,
-    )
+    decoder = FrameMessageDecoder((spec,))
+
+    class Tap(HubModule):
+        name = "tap"
+
+        def on_frame(self, frame):
+            tapped_frames.append(frame)
+
+    hub = FrameHub((8889,))
+    hub.attach(Tap())
     delta, first, second = _worker_chain()
     delta_message = bytearray(delta.message)
     delta_message[6:8] = (1).to_bytes(2, "little")
@@ -1495,18 +1505,29 @@ def test_worker_chain_resynchronizes_generic_tap_after_midframe_start():
     delta_message[41:45] = (25).to_bytes(4, "little")
     delta_message[72:80] = b"\x22" * 8
 
-    # 0x1000 is a plausible but incomplete leading length.  The generic tap
-    # must now skip it and use the known delta opcode as a frame boundary.
-    payload = b"\x00\x10" + bytes(delta_message) + first.message + second.message
-    engine.process_tcp_segment(
-        source_ip=FLOW.source_ip,
-        source_port=FLOW.source_port,
-        destination_ip=FLOW.destination_ip,
-        destination_port=FLOW.destination_port,
-        sequence=998,
-        payload=payload,
-        timestamp=1000.0,
-    )
+    # 0x1000 is a plausible but incomplete leading length.  The framer
+    # must skip it once the stream behind it proves the real boundary: two
+    # more segments that end on a boundary and show the same headers.
+    chain = bytes(delta_message) + first.message + second.message
+    sequence = 998
+    for payload in (b"\x00\x10" + chain, chain, chain):
+        hub.feed(RAW_IP_LINK_TYPE, 1000.0, segment_packet(
+            source_ip=FLOW.source_ip, source_port=FLOW.source_port,
+            destination_ip=FLOW.destination_ip, destination_port=FLOW.destination_port,
+            sequence=sequence, payload=payload, syn=False, rst=False, fin=False,
+        ))
+        sequence += len(payload)
+    hub.finish()
+    assert [frame.stream_sequence for frame in tapped_frames[:3]] == [1000, 1080, 1138]
+    assert len(tapped_frames) == 9
+    del tapped_frames[3:]
+    tracker.begin_frames(tapped_frames)
+    for frame in tapped_frames:
+        tracker.observe_frame(frame)
+    for frame in tapped_frames:
+        for record in decoder.decode(frame) or ():
+            tracker.register(toolkit_event_from_record(record), raw_message=frame.message)
+    tracker.release_frames(FLOW)
 
     assert [frame.opcode for frame in tapped_frames] == [
         0x0E6A,
@@ -2333,17 +2354,15 @@ def test_worker_companions_survive_ten_distinct_storage_operations():
     )
 
 
-def test_stale_raw_stream_companions_do_not_revive_worker():
+def test_stale_buffered_companions_do_not_revive_worker():
     emitted = []
     tracker = _tracker(emitted)
     delta, first, second = _worker_chain()
     tracker.observe_frame(delta)
     tracker.register(_storage_event(seq=1000, timestamp=1000.0, message_length=80))
 
-    tracker.observe_stream(
-        first.message + second.message,
-        PacketContext(timestamp=1003.1, flow=FLOW, stream_start=1080),
-    )
+    late = PacketContext(timestamp=1003.1, flow=FLOW)
+    tracker.begin_frames([replace(first, context=late), replace(second, context=late)])
 
     assert emitted[0].source is None
 
@@ -2734,3 +2753,137 @@ def test_origin_observer_receives_worker_evidence_independently_of_event_filter(
     assert observation.companion_opcodes == (0x1A59, 0x155E)
     assert observation.companion_lengths == (64, 30)
     assert observation.stream_sequence == 1000
+
+
+# The search on buffered frames (capture hub, step 4 part 3a) -------------------
+
+
+def _filler(opcode=0x7777, length=40):
+    message = bytearray(length)
+    message[0:2] = length.to_bytes(2, "little")
+    message[3:5] = opcode.to_bytes(2, "little")
+    return bytes(message)
+
+
+def _collect_timed(profile, segments, *, checkpoints=()):
+    """Feed ``(stream offset, payload, timestamp)`` segments after a SYN.
+
+    Returns the events, and whether origin still held an open operation
+    after each segment whose index is in ``checkpoints``.
+    """
+    collector = _EventCollector(server_ports=(8889,), opcode_profile=profile)
+    events, seen = [], {}
+    address = dict(source_ip=FLOW.source_ip, source_port=FLOW.source_port,
+                   destination_ip=FLOW.destination_ip, destination_port=FLOW.destination_port)
+    collector.engine.process_tcp_segment(**address, sequence=999, payload=b"",
+                                         timestamp=segments[0][2], syn=True)
+    for index, (offset, payload, timestamp) in enumerate(segments):
+        collector.engine.process_tcp_segment(**address, sequence=1000 + offset, payload=payload,
+                                             timestamp=timestamp)
+        events.extend(collector.drain_events())
+        if index in checkpoints:
+            seen[index] = collector._tracker.has_pending()
+    collector.engine.finish()
+    collector.finalize()
+    events.extend(collector.drain_events())
+    return events, seen
+
+
+def _cut(stream, size, timestamp=1000.0, step=0.0001):
+    return [(start, stream[start:start + size], timestamp + step * index)
+            for index, start in enumerate(range(0, len(stream), size))]
+
+
+def test_operations_on_one_connection_close_in_stream_order_however_the_burst_is_cut():
+    # A login burst: large storage messages, each spread over many segments,
+    # with other traffic between them. Through v1.2.3 the search read a copy
+    # of the last 64 chunks and lost bytes inside its own lookahead, so the
+    # order of the events depended on how the stream was cut.
+    stream = _filler() * 3
+    expected = []
+    for index in range(6):
+        records = tuple((7100 + index * 50 + row, row + 1) for row in range(40))
+        stream += _july17_unknown_operation_storage(records, token=bytes([0x41 + index]) * 8)
+        expected.extend(item_id for item_id, _quantity in records)
+        stream += b"".join(_filler() for _ in range(5))
+    stream += b"".join(_filler() for _ in range(40))
+
+    whole, _ = _collect_timed(JULY17_OPCODE_PROFILE, [(0, stream, 1000.0)])
+    assert [event.item_id for event in whole] == expected
+    assert {event.source for event in whole} == {None}
+    for size in (1460, 536, 97):
+        cut, _ = _collect_timed(JULY17_OPCODE_PROFILE, _cut(stream, size))
+        assert [(event.event_type, event.item_id, event.quantity, event.source) for event in cut] == [
+            (event.event_type, event.item_id, event.quantity, event.source) for event in whole
+        ]
+
+
+def test_a_segment_that_completes_no_message_does_not_run_the_stale_check():
+    # Known deviation: the two second limit is checked when a message
+    # arrives. Bytes that complete no message are not visible to the search.
+    token = bytes.fromhex("3141592653589793")
+    opening = _filler() * 3
+    storage = _july17_unknown_operation_storage(((4607, 1),), token=token)
+    late = _filler(length=200)
+    start = len(opening) + len(storage)
+    events, pending = _collect_timed(
+        JULY17_OPCODE_PROFILE,
+        [(0, opening + storage, 1000.0),
+         (start, late[:120], 1003.0),
+         (start + 120, late[120:], 1003.1)],
+        checkpoints=(0, 1, 2),
+    )
+    assert pending == {0: True, 1: True, 2: False}
+    assert [(event.item_id, event.source) for event in events] == [(4607, None)]
+
+
+def test_two_chunks_released_by_one_packet_are_searched_as_one():
+    # Known deviation: the compiled core gives every frame released by one
+    # packet that packet's time, so two chunks cannot be told apart. The
+    # worker proof is in the chunk that arrived first and was held.
+    token = bytes.fromhex("3141592653589793")
+    storage = _july17_unknown_operation_storage(((4607, 1),), token=token)
+    companions = b"".join(_current_companions(token))
+    opening = _filler() * 3
+    events, pending = _collect_timed(
+        JULY17_OPCODE_PROFILE,
+        [(0, opening, 1000.0),
+         (len(opening) + len(storage), companions, 1000.0),
+         (len(opening), storage, 1000.0)],
+        checkpoints=(1, 2),
+    )
+    assert pending == {1: False, 2: False}
+    assert [(event.item_id, event.source) for event in events] == [(4607, "Worker Production")]
+
+
+def test_a_cut_first_message_is_not_misframed_by_a_chain_inside_it():
+    # These instance bytes form a chain of frame-shaped spans inside the
+    # first segment. The byte after a SYN is a proven boundary, so the
+    # framer reads the first length field and never looks inside the
+    # message, however the stream is cut.
+    records = tuple((7100 + row, row + 1) for row in range(5))
+    expected = [item_id for item_id, _quantity in records]
+    stream = _july17_unknown_operation_storage(records) + _filler() * 45
+    whole, _ = _collect_timed(JULY17_OPCODE_PROFILE, [(0, stream, 1000.0)])
+    assert [event.item_id for event in whole] == expected
+    for size in (1460, 536, 97):
+        cut, _ = _collect_timed(JULY17_OPCODE_PROFILE, _cut(stream, size))
+        assert [event.item_id for event in cut] == expected, size
+
+
+def test_a_missing_message_inside_the_lookahead_reads_as_not_yet_arrived():
+    # Known deviation: the search does not read past a hole in the buffered
+    # frames, so proof behind it is not used.
+    emitted = []
+    tracker = _tracker(emitted)
+    delta, first, second = _worker_chain()
+    behind = replace(second, stream_sequence=second.stream_sequence + 40)
+    tracker.begin_frames([delta, first, behind])
+    for frame in (delta, first, behind):
+        tracker.observe_frame(frame)
+        if frame is delta:
+            tracker.register(_storage_event(seq=1000, timestamp=1000.0, message_length=80))
+    tracker.release_frames(FLOW)
+    assert not emitted and tracker.has_pending()
+    tracker.finalize_all()
+    assert [event.source for event in emitted] == [None]

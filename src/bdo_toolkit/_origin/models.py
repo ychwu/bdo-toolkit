@@ -24,9 +24,6 @@ SOURCE_WORKER_PRODUCTION = "Worker Production"
 SOURCE_PLAYER_INVENTORY = "Player Inventory"
 
 
-type _CompanionDiscoveryKey = tuple[bytes, int, int, bytes, bytes]
-
-
 @dataclass(frozen=True)
 class DecrementSpec:
     """One source-stack-decrement shape to test candidates against."""
@@ -150,6 +147,51 @@ class _ManualDecrementCandidate:
 
 
 @dataclass
+class _WindowMessage:
+    """One message after a storage operation that is not a storage message."""
+
+    position: int
+    # Kept only when it holds one of the operation's tokens.
+    message: Optional[bytes]
+    tokens: frozenset[bytes]
+
+
+@dataclass
+class _CompanionPair:
+    """Two later messages that share a token with the storage message."""
+
+    observation: CompanionObservation
+    first_index: int
+    first_position: int
+    first_message: bytes
+    message_index: int
+    position: int
+    message: bytes
+    # How many storage messages lay between the operation and this pair.
+    crossed: int
+    # False while it waits for a crossed storage message's first record.
+    accepted: bool = False
+
+
+@dataclass
+class _OpenScan:
+    """How far one operation's search has read, so nothing is read twice."""
+
+    delta_message: bytes
+    tokens: tuple[bytes, ...]
+    position: int
+    # The storage opcodes known when the search began.
+    storage_opcodes: int
+    read: int = 0
+    following: list[_WindowMessage] = field(default_factory=list)
+    crossed: list[tuple[int, bytes]] = field(default_factory=list)
+    # Pairs that were accepted or still wait, in the order they were found.
+    live: list[_CompanionPair] = field(default_factory=list)
+    # How many operations had been held when ownership was last checked.
+    owners_seen: int = -1
+
+
+@dataclass
 class _PendingDeposit:
     event: BDOEvent
     flow: FlowKey
@@ -171,16 +213,7 @@ class _PendingDeposit:
     ] = field(default_factory=dict)
     awaiting_storage_boundaries: frozenset[int] = frozenset()
     finalized: bool = False
-
-
-@dataclass(frozen=True)
-class _StreamSpan:
-    start: int
-    data: bytes
-
-    @property
-    def end(self) -> int:
-        return self.start + len(self.data)
+    scan: Optional[_OpenScan] = None
 
 
 @dataclass(frozen=True)

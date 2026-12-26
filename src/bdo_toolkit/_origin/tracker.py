@@ -5,12 +5,16 @@ from __future__ import annotations
 import dataclasses
 from collections import deque
 from threading import RLock
-from typing import Callable, Iterable, Optional
-from .._protocol import BDOFrame, FlowKey, MAX_TARGET_MESSAGE_LENGTH, PacketContext
+from typing import Callable, Iterable, Optional, Sequence
+from .._protocol import BDOFrame, FlowKey
 from ..events import BDOEvent
-from ..origin_learning import CompanionObservation, TOKEN_WIDTH
+from ..origin_learning import (
+    MIN_TOKEN_UNIQUE_BYTES,
+    TOKEN_WIDTH,
+    CompanionObservation,
+    discover_companion_observation,
+)
 from ..profiles import OriginCompanionFamily
-from .discovery import _CompanionDiscoveryCache
 from .manual import _ManualDecrementLedger
 from .models import (
     DecrementSpec,
@@ -19,10 +23,12 @@ from .models import (
     ORIGIN_WORKER,
     SOURCE_PLAYER_INVENTORY,
     SOURCE_WORKER_PRODUCTION,
+    _CompanionPair,
     _CompanionScan,
+    _OpenScan,
     _PendingDeposit,
+    _WindowMessage,
     _StagedStorageBatch,
-    _StreamSpan,
 )
 
 
@@ -38,7 +44,6 @@ class DepositOriginTracker:
     MAX_PENDING_OPERATIONS_TOTAL = 4096
     STALE_SECONDS = 2.0
     BACKWARD_WINDOW = 16
-    STREAM_SPAN_HISTORY_LIMIT = 64
     OBSERVATION_HISTORY_LIMIT = 4096
     COMPANION_PAIR_HISTORY_LIMIT = 4096
     RECORD_BOUNDARY_HISTORY_LIMIT = 4096
@@ -56,7 +61,6 @@ class DepositOriginTracker:
     ) -> None:
         known_families = tuple(known_companion_families)
         self._manual = _ManualDecrementLedger(decrement_specs, self.STALE_SECONDS)
-        self._discovery = _CompanionDiscoveryCache()
         self._emit_callback = emit
         self._origin_observer = origin_observer
         # Live capture mutates correlation state from its decoder worker while
@@ -93,7 +97,10 @@ class DepositOriginTracker:
         }
         self._storage_delta_opcodes.update(storage_delta_opcodes)
         self._recent: dict[FlowKey, deque[BDOFrame]] = {}
-        self._stream_spans: dict[FlowKey, deque[_StreamSpan]] = {}
+        # Frames an open operation may still read, by stream position.
+        # ``release_frames`` keeps at most LOOKAHEAD_FRAMES per operation,
+        # so at most LOOKAHEAD_FRAMES * MAX_PENDING_OPERATIONS_PER_FLOW.
+        self._frames: dict[FlowKey, dict[int, bytes]] = {}
         self._pending: list[_PendingDeposit] = []
         self._staged_neutral_batches: dict[
             tuple[
@@ -120,6 +127,7 @@ class DepositOriginTracker:
                 tuple[int, int, int, int, int],
             ]
         ] = deque()
+        self._operations_held = 0
         self._contested_companion_pairs: set[
             tuple[FlowKey, int, int]
         ] = set()
@@ -132,56 +140,97 @@ class DepositOriginTracker:
 
     # --- frame stream ---
 
-    def observe_stream(self, data: bytes, context: PacketContext) -> None:
-        """Observe reassembled bytes as one serialized tracker operation."""
+    def begin_frames(self, frames: Sequence[BDOFrame]) -> None:
+        """Take one connection's newly framed messages, before any is decoded.
+
+        The frames of one reassembled chunk arrive together, so an open
+        operation can read every message after it at once, and one
+        registered while they are decoded finds the messages behind it.
+        Follow with ``observe_frame`` for each and then ``release_frames``.
+        """
+        if not frames:
+            return
         with self._state_lock:
-            self._observe_stream_locked(data, context)
+            self._begin_frames_locked(frames)
         self._drain_outbox()
 
-    def _observe_stream_locked(self, data: bytes, context: PacketContext) -> None:
-        """Retain raw reassembled bytes for alignment-independent correlation.
-
-        The generic frame tap can begin in the middle of an application frame
-        when live capture starts on an established TCP connection. Target
-        opcodes can still resynchronize in that situation, so worker evidence
-        must not depend exclusively on the generic tap finding a boundary.
-        """
-        if not data or context.stream_start is None:
+    def _begin_frames_locked(self, frames: Sequence[BDOFrame]) -> None:
+        last = frames[-1]
+        flow = last.context.flow
+        buffered = self._frames.setdefault(flow, {})
+        for frame in frames:
+            if frame.stream_sequence is not None:
+                buffered[frame.stream_sequence] = frame.message
+        if not self._pending or last.stream_sequence is None:
             return
-        span = _StreamSpan(context.stream_start, bytes(data))
-        window = self._stream_spans.setdefault(
-            context.flow,
-            deque(maxlen=self.STREAM_SPAN_HISTORY_LIMIT),
-        )
-        window.append(span)
-
-        if not self._pending:
-            return
+        end = last.stream_sequence + len(last.message)
+        timestamp = last.context.timestamp
         still: list[_PendingDeposit] = []
         for pending in self._pending:
             if pending.finalized:
                 continue
-            if pending.flow != context.flow:
+            if pending.flow != flow:
                 still.append(pending)
                 continue
-            if pending.end_sequence is not None and span.end <= pending.end_sequence:
+            if pending.end_sequence is not None and end <= pending.end_sequence:
                 still.append(pending)
                 continue
-            if context.timestamp - pending.timestamp > self.STALE_SECONDS:
+            if timestamp - pending.timestamp > self.STALE_SECONDS:
                 self._close_pending(pending)
                 continue
             if not self._resolve_companions(pending):
                 still.append(pending)
         self._pending = still
 
-    def observe_frame(self, frame: BDOFrame) -> None:
-        """Observe one generic frame as one serialized tracker operation."""
+    def release_frames(self, flow: FlowKey) -> None:
+        """Drop the buffered frames no open operation can still read."""
         with self._state_lock:
-            self._observe_frame_locked(frame)
+            buffered = self._frames.get(flow)
+            if not buffered:
+                return
+            keep: set[int] = set()
+            for pending in self._pending:
+                position = pending.end_sequence
+                if pending.finalized or pending.flow != flow or position is None:
+                    continue
+                for _ in range(self.LOOKAHEAD_FRAMES):
+                    message = buffered.get(position)
+                    if message is None:
+                        break
+                    keep.add(position)
+                    position += len(message)
+            if not keep:
+                del self._frames[flow]
+            elif len(keep) < len(buffered):
+                self._frames[flow] = {
+                    start: message for start, message in buffered.items() if start in keep
+                }
+
+    def observe_frame(
+        self,
+        frame: BDOFrame,
+        *,
+        behind: bool = False,
+        latest: Optional[float] = None,
+    ) -> None:
+        """Observe one generic frame as one serialized tracker operation.
+
+        A caller that does not show every frame says what the missing ones
+        would have told the manual ledger: ``behind`` when the frame starts
+        before the end of an earlier one, and ``latest``, the latest time
+        of any frame of the connection so far.
+        """
+        with self._state_lock:
+            self._observe_frame_locked(frame, behind, latest)
         self._drain_outbox()
 
-    def _observe_frame_locked(self, frame: BDOFrame) -> None:
-        self._manual._observe_manual_frame_locked(frame)
+    def _observe_frame_locked(
+        self,
+        frame: BDOFrame,
+        behind: bool = False,
+        latest: Optional[float] = None,
+    ) -> None:
+        self._manual._observe_manual_frame_locked(frame, behind, latest)
         window = self._recent.setdefault(
             frame.context.flow,
             deque(maxlen=self.BACKWARD_WINDOW),
@@ -497,6 +546,7 @@ class DepositOriginTracker:
                 key for key in operation_keys if key[0] == pending.flow
             }
         self._pending.append(pending)
+        self._operations_held += 1
 
     def _evict_pending_fail_closed(self, pending: _PendingDeposit) -> None:
         """Finalize under resource pressure without trusting partial chains."""
@@ -528,51 +578,35 @@ class DepositOriginTracker:
     # --- anchored structural companion scan ---
 
 
+    def _frame_at(self, flow: FlowKey, start: int) -> Optional[bytes]:
+        """The whole message that starts at stream position ``start``."""
+        message = self._frames.get(flow, {}).get(start)
+        if message is None:
+            # A caller that only observed frames one by one.
+            for frame in reversed(self._recent.get(flow, ())):
+                if frame.stream_sequence == start:
+                    return frame.message
+        return message
+
     def _read_span(self, flow: FlowKey, start: int, length: int) -> Optional[bytes]:
-        """Read stream bytes ``[start, start + length)`` from frame spans."""
-        if length <= 0:
+        """Read the message at ``[start, start + length)`` from buffered frames."""
+        message = self._frame_at(flow, start)
+        if message is None or len(message) != length:
             return None
-        output = bytearray()
-        position = start
-        remaining = length
-        while remaining > 0:
-            source_start = None
-            source_data = None
-            # Prefer raw reassembled spans. Iterate newest-first so an overlap
-            # or standalone retransmission cannot shadow newer contiguous data.
-            for span in reversed(self._stream_spans.get(flow, ())):
-                offset = position - span.start
-                if 0 <= offset < len(span.data):
-                    source_start = span.start
-                    source_data = span.data
-                    break
-            if source_data is None:
-                # Unit-level callers and older integrations may only provide
-                # generic frames; retain that compatible fallback.
-                for frame in reversed(self._recent.get(flow, ())):
-                    if frame.stream_sequence is None:
-                        continue
-                    offset = position - frame.stream_sequence
-                    if 0 <= offset < len(frame.message):
-                        source_start = frame.stream_sequence
-                        source_data = frame.message
-                        break
-            if source_data is None or source_start is None:
-                return None
-            offset = position - source_start
-            chunk = source_data[offset : offset + remaining]
-            if not chunk:
-                return None
-            output += chunk
-            position += len(chunk)
-            remaining -= len(chunk)
-        return bytes(output)
+        return message
 
     def _scan_companions_after(
         self,
         pending: _PendingDeposit,
     ) -> Optional[_CompanionScan]:
-        """Scan a bounded message window, skipping unrelated message families."""
+        """Read the messages after an operation that it has not read yet.
+
+        The window is the 32 messages that follow the storage message
+        without a hole. Each is read once: the operation's eligible tokens
+        are looked for in it, and it is paired with the earlier messages
+        that hold one of the same tokens. The result is what this call
+        added; candidates found earlier stay on the operation.
+        """
         if (
             pending.end_sequence is None
             or pending.stream_sequence is None
@@ -585,40 +619,54 @@ class DepositOriginTracker:
         )
         if delta_message is None:
             return None
+        scan = pending.scan
+        if scan is None or scan.storage_opcodes != len(self._storage_delta_opcodes):
+            # A new storage opcode changes which messages are companions:
+            # read the window again from its start.
+            scan = pending.scan = _OpenScan(
+                delta_message=delta_message,
+                tokens=self._eligible_tokens(delta_message, pending.delta_prefix_end),
+                position=pending.end_sequence,
+                storage_opcodes=len(self._storage_delta_opcodes),
+            )
+        flow = pending.flow
+        if scan.read and self._frame_at(flow, pending.end_sequence) is None:
+            # The window can no longer be followed from its start.
+            return _CompanionScan((), False)
 
-        position = pending.end_sequence
-        following: list[tuple[int, bytes]] = []
-        crossed_storage_messages: list[tuple[int, bytes]] = []
-        awaiting_storage_boundaries: set[int] = set()
         observations: dict[
             tuple[int, int, int, int, int], CompanionObservation
         ] = {}
         immediate: set[tuple[int, int, int, int, int]] = set()
-        for message_index in range(self.LOOKAHEAD_FRAMES):
-            header = self._read_span(pending.flow, position, 5)
-            if header is None:
-                return _CompanionScan(
-                    tuple(observations.values()),
-                    False,
-                    frozenset(immediate),
-                    frozenset(awaiting_storage_boundaries),
-                )
-            length = int.from_bytes(header[0:2], "little")
-            if not 5 <= length <= MAX_TARGET_MESSAGE_LENGTH:
-                return _CompanionScan(
-                    tuple(observations.values()),
-                    True,
-                    frozenset(immediate),
-                    frozenset(awaiting_storage_boundaries),
-                )
-            message = self._read_span(pending.flow, position, length)
+        awaiting: set[int] = set()
+        live, scan.live = scan.live, []
+        # Only an operation held since the last look can newly claim a pair
+        # this one has accepted. The claim marks the pair contested; the
+        # candidate itself stays, as it always has.
+        newer_owner = scan.owners_seen != self._operations_held
+        scan.owners_seen = self._operations_held
+        for pair in live:
+            if not pair.accepted:
+                self._settle_pair(pending, scan, pair, observations, immediate, awaiting)
+                continue
+            scan.live.append(pair)
+            forgotten = self._missing_boundaries(pending, scan, pair)
+            if forgotten:
+                # Bounded history dropped a boundary this pair relied on.
+                awaiting.update(forgotten)
+            elif newer_owner:
+                self._pair_is_owned(pending, scan, pair)
+        tokens = scan.tokens
+        while scan.read < self.LOOKAHEAD_FRAMES:
+            # Frames follow each other without a hole; the next one has not
+            # arrived, or bytes were lost, when none starts here.
+            position = scan.position
+            message = self._frame_at(flow, position)
             if message is None:
-                return _CompanionScan(
-                    tuple(observations.values()),
-                    False,
-                    frozenset(immediate),
-                    frozenset(awaiting_storage_boundaries),
-                )
+                break
+            message_index = scan.read
+            scan.read += 1
+            scan.position += len(message)
             opcode = int.from_bytes(message[3:5], "little")
             if opcode in self._storage_delta_opcodes:
                 # A manual or independent storage action can be serialized
@@ -627,60 +675,122 @@ class DepositOriginTracker:
                 # the high-entropy token below owns the eventual pair. If the
                 # intervening wrapper repeats that same token, ownership is
                 # ambiguous and the older candidate fails closed.
-                crossed_storage_messages.append((position, message))
-                position += length
+                scan.crossed.append((position, message))
                 continue
-            for first_index, (first_sequence, first_message) in enumerate(following):
-                observation = self._discovery.discover(
-                    pending, delta_message, first_message, message,
-                    pending.delta_prefix_end,
-                )
-                if observation is None:
-                    continue
-                missing_boundaries = {
-                    sequence
-                    for sequence, _message in crossed_storage_messages
-                    if (pending.flow, sequence)
-                    not in self._first_record_boundaries
-                }
-                if missing_boundaries:
-                    # Target decoding will register these authoritative
-                    # boundaries later in the same scanner pass. Defer this
-                    # ownership decision instead of searching record bodies.
-                    awaiting_storage_boundaries.update(missing_boundaries)
-                    continue
-                bounded_storage_messages = (
-                    (
-                        sequence,
-                        storage_message,
-                        self._first_record_boundaries[(pending.flow, sequence)],
+            held = frozenset(token for token in tokens if message.find(token, 5) >= 0)
+            if held:
+                for first_index, first in enumerate(scan.following):
+                    if first.message is None or held.isdisjoint(first.tokens):
+                        continue
+                    observation = discover_companion_observation(
+                        delta_message=scan.delta_message,
+                        first_message=first.message,
+                        second_message=message,
+                        timestamp=pending.timestamp,
+                        flow=flow,
+                        stream_sequence=pending.stream_sequence,
+                        delta_prefix_end=pending.delta_prefix_end,
                     )
-                    for sequence, storage_message in crossed_storage_messages
-                )
-                if not self._observation_has_unique_pending_owner(
-                    pending,
-                    observation,
-                    bounded_storage_messages,
-                    first_message=first_message,
-                    second_message=message,
-                    pair_key=(pending.flow, first_sequence, position),
-                ):
-                    continue
-                observations.setdefault(observation.family_key, observation)
-                if (
-                    not crossed_storage_messages
-                    and first_index == 0
-                    and message_index == 1
-                ):
-                    immediate.add(observation.family_key)
-            following.append((position, message))
-            position += length
+                    if observation is None:
+                        continue
+                    self._settle_pair(
+                        pending,
+                        scan,
+                        _CompanionPair(
+                            observation=observation,
+                            first_index=first_index,
+                            first_position=first.position,
+                            first_message=first.message,
+                            message_index=message_index,
+                            position=position,
+                            message=message,
+                            crossed=len(scan.crossed),
+                        ),
+                        observations,
+                        immediate,
+                        awaiting,
+                    )
+            scan.following.append(
+                _WindowMessage(position, message if held else None, held)
+            )
 
         return _CompanionScan(
             tuple(observations.values()),
-            True,
+            scan.read >= self.LOOKAHEAD_FRAMES,
             frozenset(immediate),
-            frozenset(awaiting_storage_boundaries),
+            frozenset(awaiting),
+        )
+
+    @staticmethod
+    def _eligible_tokens(delta_message: bytes, delta_prefix_end: int) -> tuple[bytes, ...]:
+        """The tokens of a storage message that a companion can share.
+
+        The same windows ``discover_companion_observation`` tries: before
+        the first record, and varied enough to identify an operation.
+        """
+        if not 5 + TOKEN_WIDTH <= delta_prefix_end <= len(delta_message):
+            return ()
+        tokens: dict[bytes, None] = {}
+        for offset in range(5, delta_prefix_end - TOKEN_WIDTH + 1):
+            token = delta_message[offset : offset + TOKEN_WIDTH]
+            if len(set(token)) >= MIN_TOKEN_UNIQUE_BYTES:
+                tokens[token] = None
+        return tuple(tokens)
+
+    def _settle_pair(
+        self,
+        pending: _PendingDeposit,
+        scan: _OpenScan,
+        pair: _CompanionPair,
+        observations: dict[tuple[int, int, int, int, int], CompanionObservation],
+        immediate: set[tuple[int, int, int, int, int]],
+        awaiting: set[int],
+    ) -> None:
+        """Decide whether a pair of companions belongs to this operation."""
+        crossed = scan.crossed[: pair.crossed]
+        missing = self._missing_boundaries(pending, scan, pair)
+        if missing:
+            # Target decoding will register these authoritative boundaries
+            # later in the same scanner pass. Defer this ownership decision
+            # instead of searching record bodies.
+            awaiting.update(missing)
+            scan.live.append(pair)
+            return
+        if not self._pair_is_owned(pending, scan, pair):
+            return
+        pair.accepted = True
+        scan.live.append(pair)
+        observations.setdefault(pair.observation.family_key, pair.observation)
+        if not crossed and pair.first_index == 0 and pair.message_index == 1:
+            immediate.add(pair.observation.family_key)
+
+    def _missing_boundaries(
+        self, pending: _PendingDeposit, scan: _OpenScan, pair: _CompanionPair
+    ) -> set[int]:
+        return {
+            sequence
+            for sequence, _message in scan.crossed[: pair.crossed]
+            if (pending.flow, sequence) not in self._first_record_boundaries
+        }
+
+    def _pair_is_owned(
+        self, pending: _PendingDeposit, scan: _OpenScan, pair: _CompanionPair
+    ) -> bool:
+        bounded_storage_messages = (
+            (
+                sequence,
+                storage_message,
+                self._first_record_boundaries[(pending.flow, sequence)],
+            )
+            for sequence, storage_message in scan.crossed[: pair.crossed]
+        )
+        return self._observation_has_unique_pending_owner(
+            pending,
+            pair.observation,
+            bounded_storage_messages,
+            first_message=pair.first_message,
+            second_message=pair.message,
+            pair_key=(pending.flow, pair.first_position, pair.position),
         )
 
     def _observation_has_unique_pending_owner(
@@ -794,9 +904,14 @@ class DepositOriginTracker:
         if prefix_end < 5 + TOKEN_WIDTH:
             return False
         return (
-            self._discovery.discover(
-                pending, message, first_message, second_message,
-                min(prefix_end, len(message)),
+            discover_companion_observation(
+                delta_message=message,
+                first_message=first_message,
+                second_message=second_message,
+                timestamp=pending.timestamp,
+                flow=pending.flow,
+                stream_sequence=pending.stream_sequence,
+                delta_prefix_end=min(prefix_end, len(message)),
             )
             is not None
         )
@@ -987,6 +1102,11 @@ class DepositOriginTracker:
 
     # --- flushing ---
 
+    def has_pending(self) -> bool:
+        """Is any storage event still held for evidence?"""
+        with self._state_lock:
+            return bool(self._pending) or bool(self._staged_neutral_batches)
+
     def flush_stale(self, now: float) -> None:
         """Finalize expired evidence without racing producer-side mutation."""
         with self._state_lock:
@@ -1026,11 +1146,8 @@ class DepositOriginTracker:
             self._manual.reset(flow, flow_generation, resume_sequence)
 
     def _purge_flow_history_locked(self, flow: FlowKey) -> None:
-        # Discovery is content-keyed across flows. Dropping this optional cache
-        # releases closed-flow bytes without changing any retained evidence.
-        self._discovery.clear()
         self._recent.pop(flow, None)
-        self._stream_spans.pop(flow, None)
+        self._frames.pop(flow, None)
         self._manual._purge_manual_flow_locked(flow)
 
         self._family_chain_order = deque(
@@ -1105,9 +1222,8 @@ class DepositOriginTracker:
         pending, self._pending = self._pending, []
         for deposit in pending:
             self._close_pending(deposit)
-        self._discovery.clear()
         self._recent.clear()
-        self._stream_spans.clear()
+        self._frames.clear()
         self._manual.clear()
         self._family_chains.clear()
         self._family_chain_order.clear()

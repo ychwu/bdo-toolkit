@@ -261,56 +261,60 @@ def test_elo_learning_requires_cross_table_value_agreement() -> None:
     assert learning_module._choose_elo_offsets(rich, matching) == (0, 0)
 
 
+class _HiddenReplays:
+    """Each installed capture replayed with and without registered layouts.
+
+    A capture is replayed when a test first asks for it and kept after
+    that, so a test pays only for the captures it reads.
+    """
+
+    def __init__(self, installed: tuple[Path, ...]) -> None:
+        self._installed = frozenset(installed)
+        self._pairs: dict[Path, _ReplayPair] = {}
+
+    def __contains__(self, path: object) -> bool:
+        return path in self._installed
+
+    def __getitem__(self, path: Path) -> _ReplayPair:
+        if path not in self._installed:
+            raise KeyError(path)
+        if path not in self._pairs:
+            self._pairs[path] = _ReplayPair(self._registered(path), self._learned(path))
+        return self._pairs[path]
+
+    @staticmethod
+    def _registered(path: Path) -> SolareCaptureResult:
+        # All listed geometries have registered profiles. Prove the ordinary
+        # fast path does not pay for, or accidentally depend upon, the learner.
+        with patch.object(
+            result_module,
+            "learn_unknown_solare_details",
+            side_effect=_unexpected_learner_call,
+        ) as learner:
+            result = replay_solare(path, retain_raw_extensions=True)
+            assert learner.call_count == 0
+        return result
+
+    @staticmethod
+    def _learned(path: Path) -> SolareCaptureResult:
+        # Hide both lookups used by result construction and by the registered
+        # decoders. This preserves structural discovery while forcing the
+        # exact real packets through the unknown-geometry learner.
+        with ExitStack() as stack:
+            for module in (result_module, details_module):
+                for name in ("_rich_layout_for", "_overall_layout_for"):
+                    stack.enter_context(patch.object(module, name, return_value=None))
+            return replay_solare(path, retain_raw_extensions=True)
+
+
 @pytest.fixture(scope="module")
-def profile_hidden_replays() -> dict[Path, _ReplayPair]:
+def profile_hidden_replays() -> _HiddenReplays:
     """Replay installed complete captures with and without registered layouts."""
 
     installed = tuple(path for path in _COMPLETE_CAPTURE_PATHS if path.is_file())
     if not installed:
         pytest.skip("no complete Solare captures are installed")
-
-    # All listed geometries have registered profiles. Prove the ordinary fast
-    # path does not pay for, or accidentally depend upon, the learner.
-    registered: dict[Path, SolareCaptureResult] = {}
-    with patch.object(
-        result_module,
-        "learn_unknown_solare_details",
-        side_effect=_unexpected_learner_call,
-    ) as learner:
-        for path in installed:
-            registered[path] = replay_solare(
-                path,
-                retain_raw_extensions=True,
-            )
-        assert learner.call_count == 0
-
-    # Hide both lookups used by result construction and by the registered
-    # decoders. This preserves structural discovery while forcing the exact
-    # real packets through the unknown-geometry learner.
-    learned: dict[Path, SolareCaptureResult] = {}
-    with ExitStack() as stack:
-        stack.enter_context(
-            patch.object(result_module, "_rich_layout_for", return_value=None)
-        )
-        stack.enter_context(
-            patch.object(result_module, "_overall_layout_for", return_value=None)
-        )
-        stack.enter_context(
-            patch.object(details_module, "_rich_layout_for", return_value=None)
-        )
-        stack.enter_context(
-            patch.object(details_module, "_overall_layout_for", return_value=None)
-        )
-        for path in installed:
-            learned[path] = replay_solare(
-                path,
-                retain_raw_extensions=True,
-            )
-
-    return {
-        path: _ReplayPair(registered[path], learned[path])
-        for path in installed
-    }
+    return _HiddenReplays(installed)
 
 
 @pytest.mark.parametrize(
@@ -320,7 +324,7 @@ def profile_hidden_replays() -> dict[Path, _ReplayPair]:
 )
 def test_profile_hidden_replay_matches_public_fields_and_raw_bytes(
     path: Path,
-    profile_hidden_replays: dict[Path, _ReplayPair],
+    profile_hidden_replays: _HiddenReplays,
 ) -> None:
     if path not in profile_hidden_replays:
         pytest.skip("private Solare capture is not installed")
@@ -361,7 +365,7 @@ def test_profile_hidden_replay_matches_public_fields_and_raw_bytes(
 
 
 def test_learned_layout_ids_are_geometry_stable_and_content_independent(
-    profile_hidden_replays: dict[Path, _ReplayPair],
+    profile_hidden_replays: _HiddenReplays,
 ) -> None:
     compared = 0
     pattern_by_role = {
@@ -414,7 +418,7 @@ def test_learned_layout_ids_are_geometry_stable_and_content_independent(
 @pytest.mark.parametrize("unknown_role", ("rich", "overall"))
 def test_mixed_registered_and_unknown_tables_keep_independent_details(
     unknown_role: str,
-    profile_hidden_replays: dict[Path, _ReplayPair],
+    profile_hidden_replays: _HiddenReplays,
 ) -> None:
     path = optional_fixture_path('solare--leaderboard-complete-refresh--4a3672bd74')
     if path not in profile_hidden_replays:

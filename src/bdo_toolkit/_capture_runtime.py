@@ -21,6 +21,7 @@ from ._capture_backend import (
     import_scapy,
 )
 from ._capture_options import PacketCaptureOptions
+from ._captured_packets import captured_bytes_session, filter_on_dissection
 
 
 DEFAULT_CAPTURE_BUFFER_BYTES = 64 * 1024 * 1024
@@ -108,6 +109,18 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _reread_capture_tables() -> None:
+    """Refresh scapy's adapter and route tables; keep the old ones on failure."""
+
+    try:
+        from scapy.config import conf  # type: ignore
+
+        conf.ifaces.reload()
+        conf.route.resync()
+    except Exception:
+        pass
+
+
 def _new_async_sniffer(**options: Any) -> Any:
     from scapy.sendrecv import AsyncSniffer  # type: ignore
 
@@ -180,6 +193,9 @@ class LivePacketCapture:
     features do not acquire a dependency on Scapy's private Windows bindings.
     Integrity-sensitive classifiers can set ``require_capture_buffer=True``.
     That requirement applies only on Windows, where the Npcap buffer exists.
+
+    With ``captured_bytes=True`` the callback receives a ``CapturedPacket``
+    holding the bytes as captured instead of a dissected Scapy packet.
     """
 
     def __init__(
@@ -190,6 +206,7 @@ class LivePacketCapture:
         capture_buffer_bytes: int = DEFAULT_CAPTURE_BUFFER_BYTES,
         require_capture_buffer: bool = False,
         startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
+        captured_bytes: bool = False,
     ) -> None:
         if not isinstance(capture_options, PacketCaptureOptions):
             raise TypeError("capture_options must be a PacketCaptureOptions")
@@ -216,6 +233,7 @@ class LivePacketCapture:
         self._capture_buffer_bytes = capture_buffer_bytes
         self._require_capture_buffer = require_capture_buffer
         self._startup_timeout = float(startup_timeout)
+        self._captured_bytes = captured_bytes
 
         self._capture_ready = Event()
         self._state_lock = Lock()
@@ -231,6 +249,14 @@ class LivePacketCapture:
         self._buffer_error: Optional[BaseException] = None
         self._cleanup_incomplete = False
         self._cleanup_error: Optional[BaseException] = None
+        self._reread_tables = False
+
+    def prepare_reopen(self) -> None:
+        """This capture replaces one that failed: before an automatic adapter
+        choice, read the adapters and routes again, since the tables kept
+        from the first start may name the adapter that went away."""
+
+        self._reread_tables = True
 
     @property
     def endpoint(self) -> Optional[CaptureEndpoint]:
@@ -335,6 +361,8 @@ class LivePacketCapture:
 
             detected_target = None
             if self._capture_options.interface is None:
+                if self._reread_tables:
+                    _reread_capture_tables()
                 detected_target = detect_default_capture_target()
                 capture_interface = detected_target.interface
             else:
@@ -408,11 +436,15 @@ class LivePacketCapture:
                     raise
 
             sniffer_options: dict[str, Any] = {
-                "lfilter": lfilter,
+                # Filtering in Python needs the headers: dissect, but only here.
+                "lfilter": (filter_on_dissection(lfilter)
+                            if self._captured_bytes and lfilter is not None else lfilter),
                 "prn": handle_packet,
                 "store": False,
                 "started_callback": self._capture_ready.set,
             }
+            if self._captured_bytes:
+                sniffer_options["session"] = captured_bytes_session()
             if capture_socket is not None:
                 # AsyncSniffer must use exactly this enlarged socket. Supplying
                 # iface/filter too would make Scapy open another default-sized

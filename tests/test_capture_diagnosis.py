@@ -118,10 +118,14 @@ def test_invalid_timeout(timeout):
 
 def test_cli_json_and_text(snapshot, capsys):
     assert cli.main(["diagnose-capture", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["candidates"][0]["remote_port"] == 8889
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["candidates"][0]["remote_port"] == 8889
+    # The suite selects the Python capture, so that no test opens an adapter.
+    assert printed["capture"] == "python" and printed["core"] in ("rust", "python")
     assert cli.main(["diagnose-capture"]) == 0
     output = capsys.readouterr().out
     assert "Interface: ethernet" in output
+    assert "Live capture: python capture (BDO_TOOLKIT_CAPTURE=python)" in output
     assert "unverified" in output
 
 
